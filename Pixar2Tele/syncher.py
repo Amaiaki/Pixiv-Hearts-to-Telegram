@@ -1,4 +1,5 @@
 import os
+import copy
 import time
 import json
 import logging
@@ -157,7 +158,6 @@ class Syncher:
                         })
                     
                     # 如果作品被同步过，检查更新，不会更新存活状态
-                    # BUG: 更新失败不能保存元数据
                     else:
                         update_status, old_artwork = self.checkUpdateStatus(artwork, meta_dict)
                         syncno = records_df.at[artwork['id'], 'syncNo']
@@ -165,7 +165,7 @@ class Syncher:
                         match update_status:
                             case 'UpdateMeta' | 'Reupload':
                                 # 更新元数据
-                                updated_artwork = old_artwork
+                                updated_artwork = copy.deepcopy(old_artwork)
                                 for key, val in artwork.items(): updated_artwork[key] = val
                                 # 更新作品文件（如果需要）
                                 if update_status == 'Reupload':
@@ -252,7 +252,7 @@ class Syncher:
         ```
         '''
         meta_dict, records_df = self.getMetaAndRecords()
-        if artwork_info['id'] in records_df['id']: return False
+        if str(artwork_info['id']) in set(records_df['id']): return False
         # 获取作品同步序号
         syncno = records_df.iloc[-1]['syncNo'] + 1 if len(records_df) > 0 else 1
         # 补充referer和pageCount
@@ -266,7 +266,7 @@ class Syncher:
         )
         # 记录作品元数据和同步记录
         meta_dict[str(artwork_info['id'])] = artwork_info
-        records_df.loc[artwork_info['id']] = pd.Series({
+        records_df.loc[str(artwork_info['id'])] = pd.Series({
             'syncNo': int(syncno), 'id': str(artwork_info['id']),
             'existence': bool(artwork_info['existence']),
         })
@@ -309,10 +309,11 @@ class Syncher:
         ```
         '''
         meta_dict, records_df = self.getMetaAndRecords()
-        if new_artwork_info['id'] not in records_df['id']: return False
+        if str(new_artwork_info['id']) not in set(records_df['id']): return False
         # 获取旧的元数据信息
-        syncno = records_df.at[new_artwork_info['id'], 'syncNo']
-        old_artwork_info = meta_dict[str(new_artwork_info['id'])]
+        artwork_id_str = str(new_artwork_info['id'])
+        syncno = records_df.at[artwork_id_str, 'syncNo']
+        old_artwork_info = meta_dict[artwork_id_str]
         # 用新的元数据进行更新
         updated_artwork_info = dict()
         for key in old_artwork_info.keys():
@@ -329,7 +330,7 @@ class Syncher:
         )
         # 记录作品元数据和同步记录
         meta_dict[str(updated_artwork_info['id'])] = updated_artwork_info
-        records_df.at[updated_artwork_info['id'], 'existence'] = updated_artwork_info['existence']
+        records_df.at[str(updated_artwork_info['id']), 'existence'] = updated_artwork_info['existence']
         # 保存元数据和同步记录
         self.saveMetaAndRecords(meta_dict, records_df)
         # 成功
@@ -360,8 +361,8 @@ class Syncher:
                 ids_to_update.append(illust_id)
         
         # 反馈消息
+        feedback_text += f'\n{len(ids_to_update)} 个作品存活状态改变'
         for msg in feedback_messages:
-            feedback_text += f'\n{len(ids_to_update)} 个作品存活状态改变'
             autoRetry(self.bot.edit_message_text)(
                 feedback_text, msg.chat.id, msg.id, parse_mode='HTML')
         
@@ -375,9 +376,9 @@ class Syncher:
                 need_reupload=False, doc_uploading_gap_time=0,
             )
             # 反馈消息
+            feedback_text += f"\n<code>{illust_id}</code> " +\
+                f"{'活了' if new_existence else '死了'}"
             for msg in feedback_messages:
-                feedback_text += f"\n<code>{illust_id}</code> " +\
-                    f"{'活了' if new_existence else '死了'}"
                 autoRetry(self.bot.edit_message_text)(
                     feedback_text, msg.chat.id, msg.id, parse_mode='HTML')
             time.sleep(gap_time)
@@ -525,7 +526,9 @@ class Syncher:
             retry_gap_time=gap_time, max_tries=max_tries,
         )
         # 在群组中取消所有置顶
-        self.bot.unpin_all_chat_messages(self.GROUP_ID)
+        try: autoRetry(self.bot.unpin_all_chat_messages)(self.GROUP_ID)
+        except Exception as e:
+            self.logger.warning(f"群组取消置顶失败（chat_id={self.GROUP_ID}），已忽略：{e}")
         # 发送作品文件
         try:
             group_document_msg_ids = []
@@ -555,9 +558,37 @@ class Syncher:
         ):
         createDate = datetime.fromisoformat(createDate)
         updateDate = datetime.fromisoformat(updateDate)
+        bookmark_tags_plain = '#' + ' #'.join(bookmarkTags) if bookmarkTags else ''
+
+        # 按渲染后的纯文本长度控制 Telegram 图片描述 1024 字符上限
+        base_plain = \
+            f"序号：#SYNC_{syncno}\n" +\
+            f"收藏标签：{bookmark_tags_plain}\n\n" +\
+            f"标题：{str(title)}\n" +\
+            f"作品ID：{id}{' (#ERR404)' if not existence else ''}\n" +\
+            f"作者：{str(authorScreenName)}\n" +\
+            f"作者ID：{authorUserId}\n\n" +\
+            f"页数：{pageCount}    链接：PIXIV    " +\
+            f"类型：{self.ILLUST_TYPE_DICT[illustType]}\n" +\
+            f"发布于：{createDate :%y/%m/%d %H:%M:%S %z}\n" +\
+            f"修改于：{updateDate :%y/%m/%d %H:%M:%S %z}\n\n" +\
+            f"标签："
+        max_tags_len = max(0, 1024 - len(base_plain))
+
+        tags_plain = '#' + ' #'.join(tags) if tags else ''
+        if len(tags_plain) > max_tags_len:
+            kept_tags = list(tags)
+            while kept_tags:
+                kept_tags.pop()
+                candidate = ('#' + ' #'.join(kept_tags) + ' ...') if kept_tags else '...'
+                if len(candidate) <= max_tags_len:
+                    tags_plain = candidate
+                    break
+            else: tags_plain = '...'[:max_tags_len]
+
         caption = \
             f"序号：#SYNC_{syncno}\n" +\
-            f"收藏标签：{escape('#'+' #'.join(bookmarkTags))}\n\n" +\
+            f"收藏标签：{escape(bookmark_tags_plain)}\n\n" +\
             f"标题：{escape(str(title))}\n" +\
             f"作品ID：<code>{id}</code>{' (#ERR404)' if not existence else ''}\n" +\
             f"作者：{escape(str(authorScreenName))}\n" +\
@@ -566,20 +597,20 @@ class Syncher:
             f"类型：{self.ILLUST_TYPE_DICT[illustType]}\n" +\
             f"发布于：{createDate :%y/%m/%d %H:%M:%S %z}\n" +\
             f"修改于：{updateDate :%y/%m/%d %H:%M:%S %z}\n\n" +\
-            f"标签：{escape('#'+' #'.join(tags))}"
+            f"标签：{escape(tags_plain)}"
         return caption
 
 
     def getMetaAndRecords(self):
         # 元数据
         if os.path.exists(self.METADATA_FILE_PATH):
-            with open(self.METADATA_FILE_PATH, 'rt') as f:
+            with open(self.METADATA_FILE_PATH, 'rt', encoding='utf-8') as f:
                 meta_dict: dict[str, dict] = json.load(f)
         else: meta_dict: dict[str, dict] = dict()
         # 同步记录
         if os.path.exists(self.RECORDS_FILE_PATH):
             records_df = pd.read_csv(self.RECORDS_FILE_PATH,
-                dtype={'syncNo': int, 'id': str, 'existence': bool})
+                dtype={'syncNo': int, 'id': str, 'existence': bool}, encoding='utf-8')
             records_df.index = records_df['id']
         else: records_df = pd.DataFrame(columns=['syncNo', 'id', 'existence'])
         # 返回
@@ -587,13 +618,26 @@ class Syncher:
 
 
     def saveMetaAndRecords(self, meta_dict: dict, records_df: pd.DataFrame):
-        with open(self.METADATA_FILE_PATH, 'w') as f:
+        # 确保父目录存在
+        meta_dir = os.path.dirname(os.path.abspath(self.METADATA_FILE_PATH))
+        records_dir = os.path.dirname(os.path.abspath(self.RECORDS_FILE_PATH))
+        os.makedirs(meta_dir, exist_ok=True)
+        os.makedirs(records_dir, exist_ok=True)
+        # 原子写入：先写临时文件再替换，避免中途中断损坏数据
+        meta_tmp_path = f"{self.METADATA_FILE_PATH}.tmp"
+        with open(meta_tmp_path, 'wt', encoding='utf-8') as f:
             json.dump(meta_dict, f, ensure_ascii=False, indent=4, separators=(',', ': '))
-        records_df.to_csv(self.RECORDS_FILE_PATH, index=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(meta_tmp_path, self.METADATA_FILE_PATH)
+
+        records_tmp_path = f"{self.RECORDS_FILE_PATH}.tmp"
+        records_df.to_csv(records_tmp_path, index=False, encoding='utf-8')
+        os.replace(records_tmp_path, self.RECORDS_FILE_PATH)
     
 
     def isArtworkRecorded(self, artwork_id):
         _, records_df = self.getMetaAndRecords()
-        return artwork_id in records_df['id']
+        return str(artwork_id) in set(records_df['id'])
 
 

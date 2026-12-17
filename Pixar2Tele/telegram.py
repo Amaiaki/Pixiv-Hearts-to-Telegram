@@ -3,6 +3,7 @@ import re
 import time
 import shutil
 import logging
+import subprocess
 
 from PIL import Image, ImageFile, ImageSequence
 from telebot import TeleBot, apihelper
@@ -37,8 +38,9 @@ class TelegramTools:
 
         # 使用自定义 API 服务器
         if isinstance(custom_api_server_url, str) and custom_api_server_url:
-            apihelper.API_URL = os.path.join(custom_api_server_url, "bot{0}/{1}")
-            apihelper.FILE_URL = os.path.join(custom_api_server_url, "file/bot{0}/{1}")
+            base_url = custom_api_server_url.rstrip('/')
+            apihelper.API_URL = f"{base_url}/bot{{0}}/{{1}}"
+            apihelper.FILE_URL = f"{base_url}/file/bot{{0}}/{{1}}"
             self.MAX_DOCUMENT_SIZE = 2000 * 1000 * 1000
         # 使用官方 API 服务器
         else:
@@ -59,16 +61,26 @@ class TelegramTools:
         '''
         如果`photo_path`为空，则保留原图，只更新`caption`。
         '''
+        def editMessageCaption(bot: TeleBot, caption, chat_id, message_id, parse_mode):
+            try: bot.edit_message_caption(caption, chat_id, message_id, parse_mode=parse_mode)
+            except Exception as e:
+                if "message is not modified" in str(e).lower(): return
+                raise e
+
         def editMessagePhoto(bot: TeleBot, chat_id, message_id, photo_path, caption, parse_mode):
             with open(photo_path, 'rb') as photo:
                 media = InputMediaPhoto(photo, caption, parse_mode)
-                bot.edit_message_media(media, chat_id, message_id)
+                try: bot.edit_message_media(media, chat_id, message_id)
+                except Exception as e:
+                    if "message is not modified" in str(e).lower(): return
+                    raise e
 
         if photo_path is None:
-            try: autoRetry(self.bot.edit_message_caption)(
-                caption, chat_id, message_id, parse_mode=parse_mode)
+            try: autoRetry(editMessageCaption)(
+                self.bot, caption, chat_id, message_id, parse_mode)
             except Exception as e:
                 self.logger.error(f"图片描述更新失败，图片描述：\n{caption}\n报错：{e}")
+                raise e
         else:
             file_ext = os.path.splitext(photo_path)[1]
             resized_path = os.path.join(self.TEMP_PATH, f'temp{file_ext}')
@@ -80,6 +92,7 @@ class TelegramTools:
                 self.bot, chat_id, message_id, photo_path, caption, parse_mode)
             except Exception as e:
                 self.logger.error(f"带图消息更新失败，图片描述：\n{caption}\n报错：{e}")
+                raise e
 
 
     def sendPhoto2Channel(
@@ -163,19 +176,27 @@ class TelegramTools:
             msg_ids = []
 
             zip_path = os.path.join(self.TEMP_PATH, 'zip')
+            if os.path.exists(zip_path): shutil.rmtree(zip_path)
+            os.makedirs(zip_path, exist_ok=True)
             zip_file_path = os.path.join(zip_path, f'{os.path.basename(file_path)}.zip')
-            os.system(f'zip -r -s {self.MAX_DOCUMENT_SIZE//(1024**2)}M {zip_file_path} {file_path}')
 
-            # 上传分卷
-            for filename in os.listdir(zip_path):
-                volume_path = os.path.join(zip_path, filename)
-                msg: Message = autoRetry(sendDocument, base_delay=gap_time_for_sending_zip_volumes)(
-                    self.bot, chat_id, volume_path, reply_to_msg_id)
-                msg_ids.append(msg.id)
-                time.sleep(gap_time_for_sending_zip_volumes)
-            
-            # 移除本地压缩包
-            shutil.rmtree(zip_path)
+            try:
+                subprocess.run(
+                    ['zip', '-r', '-s', f'{self.MAX_DOCUMENT_SIZE // (1024**2)}M',
+                        zip_file_path, file_path],
+                    check=True,
+                )
+
+                # 上传分卷
+                for filename in sorted(os.listdir(zip_path)):
+                    volume_path = os.path.join(zip_path, filename)
+                    msg: Message = autoRetry(sendDocument, base_delay=gap_time_for_sending_zip_volumes)(
+                        self.bot, chat_id, volume_path, reply_to_msg_id)
+                    msg_ids.append(msg.id)
+                    time.sleep(gap_time_for_sending_zip_volumes)
+            finally:
+                # 移除本地压缩包
+                shutil.rmtree(zip_path, ignore_errors=True)
 
             return msg_ids
         

@@ -106,7 +106,7 @@ class PixivTools:
         # 检查文件夹是否存在，如果不存在，则创建文件夹
         if not os.path.exists(self.SAVE_PATH): os.makedirs(self.SAVE_PATH)
         # headers需要带上referer，pixiv才允许下载
-        download_headers = self.HEADERS
+        download_headers = self.HEADERS.copy()
         download_headers["referer"] = referer
 
         # 插画、漫画

@@ -12,7 +12,7 @@ from Pixar2Tele import Tasks, P2TLogging, autoRetry
 
 
 # 读取配置信息
-with open('config.toml', 'r+t') as f:
+with open('config.toml', 'rt', encoding='utf-8') as f:
     config: dict = tomlkit.load(f)
     # 时区
     timezone = config['timezone']
@@ -95,7 +95,7 @@ def manuallyModifyArtwork(message: Message):
     func=lambda msg: int(msg.from_user.id) in ALLOWED_TELEGRAM_USERS)
 def cancelAllTasks(message: Message):
     logger.info("[取消当前所有任务] 请求来自：tg://user?id=%d", message.chat.id)
-    tasks.stopAllTasks()
+    tasks.stopAllTasks(chat_id=message.chat.id)
     tasks.startScheduledTasks()
     autoRetry(bot.send_message)(message.chat.id, "✅ 已取消当前所有任务。")
 
