@@ -114,12 +114,12 @@ class Tasks:
         self.thread_scheduled_tasks.start()
     
 
-    def startTriggeredSync(self, feedback_chat_ids: list[int|str]):
+    def startTriggeredSync(self, feedback_chat_ids: list[int|str], full: bool = False):
         # 停止所有任务
         self.stopAllTasks()
-        # 启动触发同步任务
+        # 启动触发同步任务（默认增量快扫，full=True 时执行全量同步）
         self.thread_triggered_synchronizing = threading.Thread(
-            target=self.syncByTriggered, args=(feedback_chat_ids,))
+            target=self.syncByTriggered, args=(feedback_chat_ids, full))
         self.thread_triggered_synchronizing.start()
         # 恢复定时任务
         self.startScheduledTasks()
@@ -138,12 +138,12 @@ class Tasks:
                 autoRetry(self.bot.send_message)(
                     chat_id, '已取消本次同步任务，因为当前已有同步任务正在运行。')
             return False
-        # 开始同步
+        # 开始同步（每周定时任务保持全量同步与全库 404 巡检）
         try:
-            self.logger.info("[定时同步] 启动定时同步任务。")
+            self.logger.info("[定时同步] 启动定时全量同步任务。")
             logIfError(self.logger, self.syncTask)(
-                self.event_stop_scheduled_tasks, feedback_chat_ids)
-            self.logger.info("[定时同步] 定时同步任务完成。")
+                self.event_stop_scheduled_tasks, feedback_chat_ids, True)
+            self.logger.info("[定时同步] 定时全量同步任务完成。")
         finally: self.sync_lock.release()
     
 
@@ -172,29 +172,35 @@ class Tasks:
         self.logger.info(f"[清理过期文件] 目录 \"{dir}\" 清理完成。")
     
 
-    def syncByTriggered(self, feedback_chat_ids: list[int|str]):
+    def syncByTriggered(self, feedback_chat_ids: list[int|str], full: bool = False):
         if not self.sync_lock.acquire(blocking=False):
             for chat_id in feedback_chat_ids:
                 autoRetry(self.bot.send_message)(
                     chat_id, '当前已有同步任务正在运行，请稍后再试。')
             return False
+        mode_str = '全量' if full else '增量'
         try:
-            self.logger.info("[触发式同步] 启动触发式同步任务。")
+            self.logger.info(f"[触发式同步] 启动触发式{mode_str}同步任务。")
             logIfError(self.logger, self.syncTask)(
-                self.event_stop_triggered_synchronizing, feedback_chat_ids)
-            self.logger.info("[触发式同步] 触发式同步任务完成。")
+                self.event_stop_triggered_synchronizing, feedback_chat_ids, full)
+            self.logger.info(f"[触发式同步] 触发式{mode_str}同步任务完成。")
         finally: self.sync_lock.release()
     
 
-    def syncTask(self, stop_event: Event, feedback_chat_ids: list[int|str]):
-        # 确定步长，通过步长控制步数为50步左右，如果50步不能完成，则最大步长为50
+    def syncTask(self, stop_event: Event, feedback_chat_ids: list[int|str], full: bool = True):
         num_collections = self.Pixiv.countCollection()
-        pace = max(min(ceil(num_collections / 50), 50), 1)
-        # 开始同步
-        feedback_text, feedback_messages = self.Syncher.autoSync(
-            feedback_chat_ids = feedback_chat_ids, stop_event = stop_event,
-            start_offset = 0, end_offset = num_collections, pace = pace,
-        )
+        if full:
+            # 确定步长，通过步长控制步数为50步左右，如果50步不能完成，则最大步长为50
+            pace = max(min(ceil(num_collections / 50), 50), 1)
+            feedback_text, feedback_messages = self.Syncher.autoSync(
+                feedback_chat_ids = feedback_chat_ids, stop_event = stop_event,
+                start_offset = 0, end_offset = num_collections, pace = pace,
+            )
+        else:
+            feedback_text, feedback_messages = self.Syncher.incrementalSync(
+                feedback_chat_ids = feedback_chat_ids, stop_event = stop_event,
+                total_count = num_collections, pace = 48, stop_threshold = 20,
+            )
         # 完成同步
         for msg in feedback_messages:
             autoRetry(self.bot.edit_message_text)(

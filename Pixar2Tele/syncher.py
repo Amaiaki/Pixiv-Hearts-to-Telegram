@@ -82,6 +82,63 @@ class Syncher:
         self.logger = logging.getLogger('Pixar2Tele')
 
 
+    def syncSingleArtwork(
+            self,
+            artwork: dict,
+            gap_time: float = 2.8,
+            max_tries: int = 5,
+            timeout: float = 30,
+        ):
+        '''
+        同步单个作品：未记录则下载上传并入库；已记录则按需更新元数据或重新上传。
+        '''
+        existing = self.Storage.getArtwork(artwork['id'])
+
+        # 如果作品没有被同步过，需要下载和上传，会记录当前作品存活状态
+        if existing is None:
+            # 下载新作品，如果作品404，version=0，否则version=1
+            (   artwork['pages'], artwork['existence'], artwork['version'], 
+            ) = self.downloadNewArtwork(artwork, timeout)
+            with self.upload_lock:
+                # 再次确认未被并发的手动输入写入
+                if not self.Storage.isRecorded(artwork['id']):
+                    syncno = self.Storage.getNextSyncNo()
+                    # 上传，无论作品是否404，都发送消息，404的消息封面即为pixiv的404页面图片
+                    (   artwork['channelMessageId'], artwork['groupMessageId'], 
+                        artwork['groupDocumentMessageIds'],
+                    ) = self.uploadNewArtwork(syncno=syncno, artwork_info=artwork, 
+                        gap_time=gap_time, max_tries=max_tries,
+                    )
+                    # 实时写入数据库
+                    self.Storage.insertArtwork(artwork, sync_no=syncno)
+        
+        # 如果作品被同步过，检查更新，不会更新存活状态
+        else:
+            syncno, old_artwork = existing
+            update_status = self.checkUpdateStatus(artwork, old_artwork)
+
+            match update_status:
+                case 'UpdateMeta' | 'Reupload':
+                    # 更新元数据
+                    updated_artwork = copy.deepcopy(old_artwork)
+                    for key, val in artwork.items(): updated_artwork[key] = val
+                    # 更新作品文件（如果需要）
+                    if update_status == 'Reupload':
+                        (   updated_artwork['pages'], updated_artwork['version'],
+                        ) = self.downloadUpdatedArtwork(updated_artwork, timeout)
+                    # 修改封面描述，并上传新文件（如果需要）
+                    time.sleep(gap_time)
+                    updated_artwork['groupDocumentMessageIds'] = self.updateArtworkMSG(
+                        syncno=syncno, artwork_info=updated_artwork, 
+                        need_reupload=(update_status=='Reupload'), 
+                        doc_uploading_gap_time=gap_time,
+                    )
+                    # 仅在 Telegram 更新成功后写回数据库，不更新存活状态
+                    self.Storage.updateArtwork(updated_artwork, update_existence=False)
+                case 'NoUpdates': pass
+                case _: raise NotImplementedError(f'没有实现 {update_status} 的功能。')
+
+
     def autoSync(
             self,
             feedback_chat_ids: list[int|str], 
@@ -99,7 +156,7 @@ class Syncher:
 
         # bot反馈
         feedback_messages: list[Message] = []
-        curr_feedback_text = feedback_text = f'正在同步收藏夹……\n本次同步作品数量：{num_sync}'
+        curr_feedback_text = feedback_text = f'正在全量同步收藏夹……\n本次同步作品数量：{num_sync}'
         for chat_id in feedback_chat_ids:
             feedback_messages.append(autoRetry(self.bot.send_message)(chat_id, feedback_text))
         
@@ -124,51 +181,10 @@ class Syncher:
                     if stop_event.is_set():
                         return curr_feedback_text, feedback_messages
 
-                    existing = self.Storage.getArtwork(artwork['id'])
-
-                    # 如果作品没有被同步过，需要下载和上传，会记录当前作品存活状态
-                    if existing is None:
-                        # 下载新作品，如果作品404，version=0，否则version=1
-                        (   artwork['pages'], artwork['existence'], artwork['version'], 
-                        ) = self.downloadNewArtwork(artwork, timeout)
-                        with self.upload_lock:
-                            # 再次确认未被并发的手动输入写入
-                            if not self.Storage.isRecorded(artwork['id']):
-                                syncno = self.Storage.getNextSyncNo()
-                                # 上传，无论作品是否404，都发送消息，404的消息封面即为pixiv的404页面图片
-                                (   artwork['channelMessageId'], artwork['groupMessageId'], 
-                                    artwork['groupDocumentMessageIds'],
-                                ) = self.uploadNewArtwork(syncno=syncno, artwork_info=artwork, 
-                                    gap_time=gap_time, max_tries=max_tries,
-                                )
-                                # 实时写入数据库
-                                self.Storage.insertArtwork(artwork, sync_no=syncno)
-                    
-                    # 如果作品被同步过，检查更新，不会更新存活状态
-                    else:
-                        syncno, old_artwork = existing
-                        update_status = self.checkUpdateStatus(artwork, old_artwork)
-
-                        match update_status:
-                            case 'UpdateMeta' | 'Reupload':
-                                # 更新元数据
-                                updated_artwork = copy.deepcopy(old_artwork)
-                                for key, val in artwork.items(): updated_artwork[key] = val
-                                # 更新作品文件（如果需要）
-                                if update_status == 'Reupload':
-                                    (   updated_artwork['pages'], updated_artwork['version'],
-                                    ) = self.downloadUpdatedArtwork(updated_artwork, timeout)
-                                # 修改封面描述，并上传新文件（如果需要）
-                                time.sleep(gap_time)
-                                updated_artwork['groupDocumentMessageIds'] = self.updateArtworkMSG(
-                                    syncno=syncno, artwork_info=updated_artwork, 
-                                    need_reupload=(update_status=='Reupload'), 
-                                    doc_uploading_gap_time=gap_time,
-                                )
-                                # 仅在 Telegram 更新成功后写回数据库，不更新存活状态
-                                self.Storage.updateArtwork(updated_artwork, update_existence=False)
-                            case 'NoUpdates': pass
-                            case _: raise NotImplementedError(f'没有实现 {update_status} 的功能。')
+                    self.syncSingleArtwork(
+                        artwork=artwork, gap_time=gap_time,
+                        max_tries=max_tries, timeout=timeout,
+                    )
                     
                     # 记录当前作品存活状态
                     existence_dict[str(artwork['id'])] = (int(artwork['authorUserId']) > 0)
@@ -192,12 +208,150 @@ class Syncher:
                 except Exception as e:
                     raise RuntimeError(f"反馈消息更新出错，当前消息内容：{curr_feedback_text}\n原始报错：{e}")
         
-        # 更新作品存活状态
+        # 更新作品存活状态（全量模式：含全库 404 巡检）
         curr_feedback_text = self.updateExistences(
             feedback_text=curr_feedback_text, feedback_messages=feedback_messages, 
-            checked_existence_dict=existence_dict, gap_time=gap_time,
+            checked_existence_dict=existence_dict, gap_time=gap_time, check_missing=True,
         )
         # 返回反馈消息
+        return curr_feedback_text, feedback_messages
+
+
+    def incrementalSync(
+            self,
+            feedback_chat_ids: list[int|str],
+            stop_event: Event,
+            total_count: int,
+            pace: int = 48,
+            stop_threshold: int = 20,
+            gap_time: float = 2.8,
+            max_tries: int = 5,
+            timeout: float = 30,
+        ):
+        '''
+        增量快扫同步：
+        1. 若本地库为空，自动回退为全量同步；
+        2. 否则从最新收藏往旧翻页探测，连续遇到 `stop_threshold` 条已同步且无更新的作品时停止；
+        3. 将待处理列表反转为从旧到新顺序再下载上传，严格保持收藏顺序与 `#SYNC_` 序号递增。
+        '''
+        if self.Storage.countArtworks() == 0:
+            full_pace = max(min(total_count // 50 if total_count >= 50 else total_count, 50), 1)
+            return self.autoSync(
+                feedback_chat_ids=feedback_chat_ids, stop_event=stop_event,
+                start_offset=0, end_offset=total_count, pace=full_pace,
+                gap_time=gap_time, max_tries=max_tries, timeout=timeout,
+            )
+
+        # bot反馈：阶段一（探测边界）
+        feedback_messages: list[Message] = []
+        curr_feedback_text = '正在增量扫描收藏夹……'
+        for chat_id in feedback_chat_ids:
+            feedback_messages.append(autoRetry(self.bot.send_message)(chat_id, curr_feedback_text))
+
+        pending_artworks: list[dict] = []
+        seen_ids: set[str] = set()
+        existence_dict: dict[str, bool] = dict()
+        unchanged_streak = 0
+        scanned_count = 0
+        offset = 0
+
+        while offset < total_count:
+            if stop_event.is_set():
+                return curr_feedback_text, feedback_messages
+
+            limit = min(pace, total_count - offset)
+            artwork_infos = self.Pixiv.getCollectionInfos(
+                tag='', offset=offset, limit=limit,
+                rest='show', timeout=timeout,
+            )
+            if not artwork_infos: break
+
+            for artwork in artwork_infos:
+                if stop_event.is_set():
+                    return curr_feedback_text, feedback_messages
+
+                artwork_id = str(artwork['id'])
+                if artwork_id in seen_ids: continue
+                seen_ids.add(artwork_id)
+                scanned_count += 1
+                existence_dict[artwork_id] = (int(artwork['authorUserId']) > 0)
+
+                existing = self.Storage.getArtwork(artwork_id)
+                if existing is None:
+                    pending_artworks.append(artwork)
+                    unchanged_streak = 0
+                else:
+                    _, old_artwork = existing
+                    if self.checkUpdateStatus(artwork, old_artwork) != 'NoUpdates':
+                        pending_artworks.append(artwork)
+                        unchanged_streak = 0
+                    else:
+                        unchanged_streak += 1
+                        if unchanged_streak >= stop_threshold: break
+
+            if unchanged_streak >= stop_threshold: break
+            offset += len(artwork_infos)
+            if offset < total_count: time.sleep(min(gap_time, 1.0))
+
+        # 无新增也无更新，仅顺带检查扫描范围内是否有存活状态变动
+        if not pending_artworks:
+            curr_feedback_text = f'增量扫描完成（已扫描 {scanned_count} 个作品），未发现新增或更新的作品。'
+            for msg in feedback_messages:
+                autoRetry(self.bot.edit_message_text)(
+                    curr_feedback_text, msg.chat.id, msg.id, parse_mode='HTML')
+            curr_feedback_text = self.updateExistences(
+                feedback_text=curr_feedback_text, feedback_messages=feedback_messages,
+                checked_existence_dict=existence_dict, gap_time=gap_time, check_missing=False,
+            )
+            return curr_feedback_text, feedback_messages
+
+        # 阶段二：反转为从旧到新的收藏顺序，按序同步
+        pending_artworks.reverse()
+        num_sync = len(pending_artworks)
+        first_syncno = self.Storage.getSyncNo(pending_artworks[0]['id'])
+        if first_syncno is None: first_artwork_syncno = self.Storage.getNextSyncNo()
+        else: first_artwork_syncno = first_syncno
+
+        feedback_text = (
+            f'正在增量同步收藏夹……\n'
+            f'已扫描：{scanned_count} 个 | 待同步：{num_sync} 个\n'
+            f'起始序号：{first_artwork_syncno}'
+        )
+        curr_feedback_text = feedback_text
+        for msg in feedback_messages:
+            autoRetry(self.bot.edit_message_text)(
+                curr_feedback_text, msg.chat.id, msg.id, parse_mode='HTML')
+
+        report_step = max(1, num_sync // 20)
+        for idx, artwork in enumerate(pending_artworks, start=1):
+            if stop_event.is_set():
+                return curr_feedback_text, feedback_messages
+            try:
+                self.syncSingleArtwork(
+                    artwork=artwork, gap_time=gap_time,
+                    max_tries=max_tries, timeout=timeout,
+                )
+            except Exception as e:
+                raise RuntimeError(f"增量同步出错，当前作品：{artwork['id']}\n原始报错：{e}")
+
+            if idx % report_step == 0 or idx == num_sync:
+                last_syncno = self.Storage.getSyncNo(artwork['id'])
+                curr_feedback_text = feedback_text +\
+                    f"\n当前序号：{last_syncno}" +\
+                    f"\n进度：{100 * idx / num_sync :.2f}%"
+                try:
+                    for msg in feedback_messages:
+                        autoRetry(self.bot.edit_message_text)(
+                            curr_feedback_text, msg.chat.id, msg.id, parse_mode='HTML')
+                except Exception as e:
+                    raise RuntimeError(f"反馈消息更新出错，当前消息内容：{curr_feedback_text}\n原始报错：{e}")
+            time.sleep(gap_time)
+
+        # 仅更新本次扫描范围内发现的存活状态变动，不发起额外 404 巡检请求
+        curr_feedback_text = self.updateExistences(
+            feedback_text=curr_feedback_text, feedback_messages=feedback_messages,
+            checked_existence_dict=existence_dict, gap_time=gap_time, check_missing=False,
+        )
         return curr_feedback_text, feedback_messages
     
 
@@ -270,9 +424,10 @@ class Syncher:
             feedback_messages: list[Message],
             checked_existence_dict: dict[str, bool],
             gap_time: float,
+            check_missing: bool = True,
         ) -> str:
         '''
-        更新作品存活状态。
+        更新作品存活状态。`check_missing=False` 时仅检查 `checked_existence_dict` 覆盖范围内的作品，不发起额外 404 查询。
         '''
         # 检查有哪些作品存活状态发生变化
         records = self.Storage.getAllRecords()
@@ -280,12 +435,15 @@ class Syncher:
         for row in records:
             illust_id = row['id']
             if illust_id not in checked_existence_dict:
-                if self.Pixiv.exists(illust_id) != row['existence']:
+                if check_missing and self.Pixiv.exists(illust_id) != row['existence']:
                     ids_to_update.append((illust_id, not row['existence']))
                     time.sleep(gap_time)
             elif checked_existence_dict[illust_id] != row['existence']:
                 ids_to_update.append((illust_id, not row['existence']))
         
+        # 增量模式下若无变动则不追加冗余提示行
+        if not check_missing and not ids_to_update: return feedback_text
+
         # 反馈消息
         feedback_text += f'\n{len(ids_to_update)} 个作品存活状态改变'
         for msg in feedback_messages:

@@ -67,7 +67,7 @@ def showHelpInfo(message:Message):
     logger.info("[用法提示] 请求来自：tg://user?id=%d", message.chat.id)
     autoRetry(bot.send_message)(message.chat.id, parse_mode='HTML',
         text="<code>/start</code>\n<blockquote>开启对话，查看命令用法。</blockquote>\n" +\
-            "<code>/sync</code>\n<blockquote>命令式（触发式）同步 Pixiv 收藏夹。</blockquote>" +\
+            "<code>/sync</code> / <code>/sync full</code>\n<blockquote>命令式同步 Pixiv 收藏夹（默认增量快扫，加 <code>full</code> 为全量同步与 404 巡检）。</blockquote>" +\
             "<code>/input</code>\n<blockquote>手动输入作品。</blockquote>" +\
             "<code>/modify</code>\n<blockquote>手动修改作品。</blockquote>" +\
             "<code>/cancel</code>\n<blockquote>取消所有当前任务。</blockquote>",
@@ -77,9 +77,17 @@ def showHelpInfo(message:Message):
 @bot.message_handler(commands=['sync'], 
     func=lambda msg: int(msg.from_user.id) in ALLOWED_TELEGRAM_USERS)
 def syncByTriggered(message: Message):
-    '''触发式/命令式同步Pixiv收藏夹，无参数。'''
-    logger.info("[触发式同步] 请求来自：tg://user?id=%d", message.chat.id)
-    tasks.startTriggeredSync(feedback_chat_ids=[message.chat.id])
+    '''触发式/命令式同步Pixiv收藏夹：默认增量快扫，`/sync full` 为全量同步。'''
+    args = (message.text or '').split()[1:]
+    if not args: full = False
+    elif args[0].lower() == 'full': full = True
+    else:
+        autoRetry(bot.send_message)(message.chat.id, parse_mode='HTML',
+            text="用法：<code>/sync</code>（增量快扫）或 <code>/sync full</code>（全量同步）。")
+        return
+    mode_str = '全量' if full else '增量'
+    logger.info("[触发式同步] 请求来自：tg://user?id=%d（模式：%s）", message.chat.id, mode_str)
+    tasks.startTriggeredSync(feedback_chat_ids=[message.chat.id], full=full)
 
 
 @bot.message_handler(commands=['input'], 
