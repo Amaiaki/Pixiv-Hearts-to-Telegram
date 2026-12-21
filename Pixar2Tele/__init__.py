@@ -1,4 +1,4 @@
-from .utils import P2TLogging, autoRetry, logIfError
+from .utils import P2TLogging, autoRetry, logIfError, PixivAuthError
 
 _ = P2TLogging()
 

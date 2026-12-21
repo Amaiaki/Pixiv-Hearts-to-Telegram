@@ -8,13 +8,14 @@ import schedule
 import threading
 
 from math import ceil
+from html import escape
 from threading import Event
 from telebot import TeleBot, types
 from telebot.types import Message, CallbackQuery
 
 from .syncher import Syncher
-from .utils import autoRetry, logIfError
 from .models import validateArtworkDict
+from .utils import autoRetry, logIfError, PixivAuthError
 
 
 
@@ -187,20 +188,38 @@ class Tasks:
         finally: self.sync_lock.release()
     
 
+    def notifyAuthFailure(self, chat_ids: list[int|str], err: Exception):
+        target_ids = list(dict.fromkeys(chat_ids if chat_ids else self.ALLOWED_TELEGRAM_USERS))
+        alert_text = (
+            "⚠️ <b>Pixiv Cookie 可能已过期或失效</b>\n"
+            f"详情：<code>{escape(str(err))}</code>\n"
+            "请重新获取浏览器 Cookie（含 <code>PHPSESSID</code>）并更新 <code>config.toml</code> 后重启服务。"
+        )
+        for chat_id in target_ids:
+            try: autoRetry(self.bot.send_message)(chat_id, alert_text, parse_mode='HTML')
+            except Exception as send_err:
+                self.logger.error(f"[Pixiv认证失败] 向 tg://user?id={chat_id} 发送提醒失败：{send_err}")
+
+
     def syncTask(self, stop_event: Event, feedback_chat_ids: list[int|str], full: bool = True):
-        num_collections = self.Pixiv.countCollection()
-        if full:
-            # 确定步长，通过步长控制步数为50步左右，如果50步不能完成，则最大步长为50
-            pace = max(min(ceil(num_collections / 50), 50), 1)
-            feedback_text, feedback_messages = self.Syncher.autoSync(
-                feedback_chat_ids = feedback_chat_ids, stop_event = stop_event,
-                start_offset = 0, end_offset = num_collections, pace = pace,
-            )
-        else:
-            feedback_text, feedback_messages = self.Syncher.incrementalSync(
-                feedback_chat_ids = feedback_chat_ids, stop_event = stop_event,
-                total_count = num_collections, pace = 48, stop_threshold = 20,
-            )
+        try:
+            num_collections = self.Pixiv.countCollection()
+            if full:
+                # 确定步长，通过步长控制步数为50步左右，如果50步不能完成，则最大步长为50
+                pace = max(min(ceil(num_collections / 50), 50), 1)
+                feedback_text, feedback_messages = self.Syncher.autoSync(
+                    feedback_chat_ids = feedback_chat_ids, stop_event = stop_event,
+                    start_offset = 0, end_offset = num_collections, pace = pace,
+                )
+            else:
+                feedback_text, feedback_messages = self.Syncher.incrementalSync(
+                    feedback_chat_ids = feedback_chat_ids, stop_event = stop_event,
+                    total_count = num_collections, pace = 48, stop_threshold = 20,
+                )
+        except PixivAuthError as e:
+            self.logger.error(f"[Pixiv认证失败] {e}")
+            self.notifyAuthFailure(feedback_chat_ids, e)
+            return
         # 完成同步
         for msg in feedback_messages:
             autoRetry(self.bot.edit_message_text)(

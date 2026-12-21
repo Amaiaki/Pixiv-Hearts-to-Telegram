@@ -16,6 +16,8 @@ class MessageNotFound(Exception):
     '''找不到指定消息'''
 class MessageSendingFailed(Exception):
     '''消息发送失败'''
+class PixivAuthError(Exception):
+    '''Pixiv 认证失败或 Cookie 已过期'''
 
 
 
@@ -34,6 +36,9 @@ def autoRetry(
             try:
                 feedback = func(*args, **kwargs)
                 return feedback
+            except PixivAuthError:
+                # Pixiv 认证/Cookie 失效无法通过重试恢复，直接抛出
+                raise
             except Exception as e:
                 err = e
                 error_code = getattr(e, 'error_code', None)

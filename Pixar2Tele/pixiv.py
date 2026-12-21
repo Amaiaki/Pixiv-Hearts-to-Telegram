@@ -9,7 +9,7 @@ import zipfile
 import requests
 import imageio.v2 as imageio
 
-from .utils import autoRetry
+from .utils import autoRetry, PixivAuthError
 
 
 
@@ -23,13 +23,82 @@ class PixivTools:
         ):
         self.USER_ID = pixiv_user_id
         self.SAVE_PATH = save_path
-        self.HEADERS = headers
+        self.HEADERS = headers.copy() if headers else dict()
         self.PROXIES = proxies
         
         self.ILLUST_TYPE_DICT = {0:'插画', 1:'漫画', 2:'动图', 3:'小说'}
 
+        # 使用 Session 复用 TCP/TLS 连接
+        self.session = requests.Session()
+        if self.HEADERS: self.session.headers.update(self.HEADERS)
+        if self.PROXIES: self.session.proxies.update(self.PROXIES)
+
         # 日志
         self.logger = logging.getLogger('Pixar2Tele')
+
+
+    def _checkAuthFailure(self, resp, data: dict = None):
+        '''检查 Pixiv 响应是否表明 Cookie 过期或未登录。'''
+        status_code = getattr(resp, 'status_code', 200)
+        url = str(getattr(resp, 'url', '') or '')
+        if status_code in (401, 403):
+            raise PixivAuthError(f"Pixiv 返回 HTTP {status_code}，Cookie 可能已过期或被风控拦截。")
+        if 'accounts.pixiv.net' in url or '/login' in url:
+            raise PixivAuthError("Pixiv 重定向至登录页，Cookie 已失效。")
+        if isinstance(data, dict) and data.get('error'):
+            msg = str(data.get('message', '') or '')
+            auth_keywords = ('ログイン', 'login', 'log in', '登录', '登入', 'unauthorized', 'forbidden')
+            if any(kw in msg.lower() for kw in auth_keywords):
+                raise PixivAuthError(f"Pixiv 要求登录（{msg}），Cookie 可能已过期。")
+
+
+    def _requestJson(
+            self,
+            url: str,
+            headers: dict = None,
+            timeout: float = 30,
+            allow_not_found: bool = False,
+        ) -> dict:
+        '''请求 Pixiv Ajax JSON 接口并统一校验认证状态。'''
+        def doGet():
+            resp = self.session.get(
+                url, headers=headers or self.HEADERS,
+                timeout=timeout, proxies=self.PROXIES,
+            )
+            self._checkAuthFailure(resp)
+            try: data = resp.json()
+            except Exception:
+                content_type = str(getattr(resp, 'headers', dict()).get('Content-Type', '') or '')
+                if 'text/html' in content_type.lower():
+                    raise PixivAuthError("Pixiv 返回了 HTML 页面而非 JSON，Cookie 可能已失效或触发风控。")
+                raise RuntimeError(f"Pixiv 响应无法解析为 JSON（HTTP {getattr(resp, 'status_code', 'unknown')}）。")
+            self._checkAuthFailure(resp, data)
+            status_code = getattr(resp, 'status_code', 200)
+            if not allow_not_found and status_code >= 400:
+                raise RuntimeError(f"Pixiv 请求失败（HTTP {status_code}）：{url}")
+            return data
+
+        return autoRetry(doGet)()
+
+
+    def _requestBinary(
+            self,
+            url: str,
+            headers: dict = None,
+            timeout: float = 30,
+        ) -> bytes:
+        '''下载 Pixiv 原图或动图压缩包二进制内容。'''
+        def doGet():
+            resp = self.session.get(
+                url, headers=headers or self.HEADERS,
+                timeout=timeout, proxies=self.PROXIES,
+            )
+            status_code = getattr(resp, 'status_code', 200)
+            if status_code >= 400:
+                raise RuntimeError(f"Pixiv 资源下载失败（HTTP {status_code}）：{url}")
+            return resp.content
+
+        return autoRetry(doGet)()
     
 
     def getCollectionInfos(
@@ -53,11 +122,13 @@ class PixivTools:
         '''
         artwork_infos = []
 
-        resp = autoRetry(requests.get)(
+        resp = self._requestJson(
             f"https://www.pixiv.net/ajax/user/{self.USER_ID}/illusts/" + \
                 f"bookmarks?tag={tag}&offset={offset}&limit={limit}&rest={rest}",
-            headers=self.HEADERS, timeout=timeout, proxies=self.PROXIES,
-        ).json()
+            timeout=timeout,
+        )
+        if resp.get("error") or not isinstance(resp.get("body"), dict) or "works" not in resp["body"]:
+            raise PixivAuthError(f"获取收藏列表失败（{resp.get('message', '响应结构异常')}），Cookie 可能已过期。")
         datas = resp["body"]["works"]
         bookmark_tags: dict = resp["body"].get("bookmarkTags", dict())
         
@@ -142,10 +213,10 @@ class PixivTools:
         :rtype: `list[str]`
         '''
         # 请求图片详情
-        image_data = autoRetry(requests.get)(
+        image_data = self._requestJson(
             f"https://www.pixiv.net/ajax/illust/{illust_id}/pages?lang=zh",
-            headers=download_headers, timeout=timeout, proxies=self.PROXIES,
-        ).json()["body"]
+            headers=download_headers, timeout=timeout,
+        )["body"]
 
         pages = []
         for page in image_data:
@@ -158,9 +229,9 @@ class PixivTools:
 
             # 当图片没被下载时，下载图片
             if not os.path.exists(file_path):
-                resp = autoRetry(requests.get)(download_url, 
-                    headers=download_headers, timeout=timeout, proxies=self.PROXIES)
-                with open(file_path, "wb") as file: file.write(resp.content)
+                content = self._requestBinary(
+                    download_url, headers=download_headers, timeout=timeout)
+                with open(file_path, "wb") as file: file.write(content)
                 time.sleep(gap_time)
     
         return pages
@@ -186,17 +257,17 @@ class PixivTools:
         
         # 当动图还未下载时，下载动图帧
         if not os.path.exists(file_path):
-            ugoira_meta = autoRetry(requests.get)(
+            ugoira_meta = self._requestJson(
                 f"https://www.pixiv.net/ajax/illust/{illust_id}/ugoira_meta", 
-                headers=download_headers, timeout=timeout, proxies=self.PROXIES,
-            ).json()
-            ugoira_zip = autoRetry(requests.get)(
+                headers=download_headers, timeout=timeout,
+            )
+            ugoira_zip_content = self._requestBinary(
                 ugoira_meta['body']['originalSrc'], 
-                headers=download_headers, timeout=timeout, proxies=self.PROXIES,
+                headers=download_headers, timeout=timeout,
             )
             
             zip_path = os.path.join(self.SAVE_PATH, f"{illust_id}.zip")
-            with open(zip_path, 'wb') as f: f.write(ugoira_zip.content)
+            with open(zip_path, 'wb') as f: f.write(ugoira_zip_content)
             with zipfile.ZipFile(zip_path, 'r') as zip_ref:
                 zip_ref.extractall(os.path.join(self.SAVE_PATH, f"{illust_id}"))
             os.remove(zip_path)
@@ -217,22 +288,24 @@ class PixivTools:
         return [file_name]
 
 
-    def countCollection(self) -> int:
+    def countCollection(self, timeout: float = 30) -> int:
         '''获取收藏总数。'''
-        resp = autoRetry(requests.get)(
+        resp = self._requestJson(
             f"https://www.pixiv.net/ajax/user/{self.USER_ID}" +\
                 "/illusts/bookmarks?tag=&offset=0&limit=1&rest=show",
-            headers=self.HEADERS,
+            timeout=timeout,
         )
-        count = resp.json()["body"]["total"]
+        if resp.get("error") or not isinstance(resp.get("body"), dict) or "total" not in resp["body"]:
+            raise PixivAuthError(f"获取收藏总数失败（{resp.get('message', '响应结构异常')}），Cookie 可能已过期。")
+        count = resp["body"]["total"]
         return count
     
 
     def exists(self, illust_id, timeout: float = 20) -> bool:
-        resp = autoRetry(requests.get)(
+        data = self._requestJson(
             f"https://www.pixiv.net/ajax/illust/{illust_id}",
-            headers=self.HEADERS, timeout=timeout, proxies=self.PROXIES,
+            timeout=timeout, allow_not_found=True,
         )
-        return not resp.json()['error']
+        return not data['error']
 
 

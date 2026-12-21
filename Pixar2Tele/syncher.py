@@ -13,7 +13,7 @@ from telebot.types import Message
 from .pixiv import PixivTools
 from .storage import ArtworkStorage
 from .telegram import TelegramTools
-from .utils import autoRetry, MessageSendingFailed
+from .utils import autoRetry, MessageSendingFailed, PixivAuthError
 
 
 
@@ -192,6 +192,7 @@ class Syncher:
             
                 time.sleep(gap_time)
             
+            except PixivAuthError: raise
             except Exception as e:
                 raise RuntimeError(f"同步出错，当前作品：{artwork['id']}\n原始报错：{e}")
             
@@ -331,6 +332,7 @@ class Syncher:
                     artwork=artwork, gap_time=gap_time,
                     max_tries=max_tries, timeout=timeout,
                 )
+            except PixivAuthError: raise
             except Exception as e:
                 raise RuntimeError(f"增量同步出错，当前作品：{artwork['id']}\n原始报错：{e}")
 
