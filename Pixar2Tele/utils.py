@@ -21,6 +21,22 @@ class PixivAuthError(Exception):
 
 
 
+def normalizeProxies(proxy_cfg: str | dict | None) -> dict | None:
+    '''
+    将配置中的代理标准化为 `requests` / `telebot` 可用的字典格式。
+    支持留空/`None`、单字符串 URL（自动应用于 http/https）或字典形式。
+    '''
+    if not proxy_cfg: return None
+    if isinstance(proxy_cfg, str):
+        url = proxy_cfg.strip()
+        return {'http': url, 'https': url} if url else None
+    if isinstance(proxy_cfg, dict):
+        cleaned = {str(k): str(v).strip() for k, v in proxy_cfg.items() if isinstance(v, str) and v.strip()}
+        return cleaned if cleaned else None
+    raise ValueError(f"不支持的代理配置类型：{type(proxy_cfg).__name__}")
+
+
+
 def autoRetry(
     func: Callable,
     max_tries: int = 5,

@@ -27,9 +27,12 @@ with open('config.toml', 'rt', encoding='utf-8') as f:
     )
     # 设置任务，并初始化
     paths_cfg: dict = config['paths']
+    schedule_cfg: dict = config.get('schedule', dict())
+    pixiv_proxy = config['pixiv'].get('proxy') or config['pixiv'].get('proxies')
+    telegram_proxy = config['telegram'].get('proxy') or config['telegram'].get('proxies')
     tasks = Tasks(
         bot = bot,
-        custom_api_server_url = config['telegram']['customApiServerURL'],
+        custom_api_server_url = config['telegram'].get('customApiServerURL'),
         allowed_telegram_users = config['telegram']['allowedUsers'],
         pixiv_user_id = config['pixiv']['userID'],
         channel_id = config['telegram']['archiveChatIDs']['channel'],
@@ -42,8 +45,13 @@ with open('config.toml', 'rt', encoding='utf-8') as f:
         save_path = paths_cfg['artworkSave'],
         temp_path = './temp',
         headers = config['pixiv']['headers'],
-        proxies = None,
+        proxies = pixiv_proxy,
         timezone = timezone,
+        telegram_proxy = telegram_proxy,
+        sync_day = schedule_cfg.get('syncDay', 'monday'),
+        sync_time = schedule_cfg.get('syncTime', '09:30'),
+        cleanup_time = schedule_cfg.get('cleanupTime', '09:00'),
+        cleanup_keep_seconds = schedule_cfg.get('cleanupKeepSeconds', 86400),
     )
 
 

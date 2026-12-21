@@ -5,11 +5,12 @@ import logging
 import tempfile
 import subprocess
 
+from urllib.parse import urlparse
 from PIL import Image, ImageFile, ImageSequence
 from telebot import TeleBot, apihelper
 from telebot.types import Message, InputMediaPhoto
 
-from .utils import autoRetry, MessageNotFound
+from .utils import autoRetry, MessageNotFound, normalizeProxies
 
 
 
@@ -25,6 +26,7 @@ class TelegramTools:
             dustbin_id: int,
             temp_path: str,
             custom_api_server_url: str = None,
+            proxy: str | dict = None,
         ):
         self.bot = bot
 
@@ -36,6 +38,9 @@ class TelegramTools:
 
         os.makedirs(temp_path, exist_ok=True)
 
+        # 日志
+        self.logger = logging.getLogger('Pixar2Tele')
+
         # 使用自定义 API 服务器
         if isinstance(custom_api_server_url, str) and custom_api_server_url:
             base_url = custom_api_server_url.rstrip('/')
@@ -45,9 +50,25 @@ class TelegramTools:
         # 使用官方 API 服务器
         else:
             self.MAX_DOCUMENT_SIZE = 50 * 1000 * 1000
-        
-        # 日志
-        self.logger = logging.getLogger('Pixar2Tele')
+
+        # Telegram Bot API 代理配置（本地/内网 Bot API 自动跳过代理以防 502）
+        self.PROXIES = None
+        proxies = normalizeProxies(proxy)
+        if proxies:
+            if isinstance(custom_api_server_url, str) and custom_api_server_url:
+                host = (urlparse(custom_api_server_url).hostname or '').lower()
+                local_hosts = {'localhost', '127.0.0.1', '::1', 'caddy', 'telegram-bot-api', 'host.docker.internal'}
+                if host in local_hosts:
+                    self.logger.warning(
+                        f"[代理配置] 检测到本地/内网 customApiServerURL ({custom_api_server_url})，"
+                        "已自动忽略 telegram.proxy，避免影响本地 Bot API 通信。"
+                    )
+                else:
+                    self.PROXIES = proxies
+                    apihelper.proxy = proxies
+            else:
+                self.PROXIES = proxies
+                apihelper.proxy = proxies
     
 
     def updatePhoto(

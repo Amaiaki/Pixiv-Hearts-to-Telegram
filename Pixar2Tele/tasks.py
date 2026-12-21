@@ -38,9 +38,14 @@ class Tasks:
             save_path: str = './我的Pixiv公开收藏夹',
             temp_path: str = './temp',
             headers: dict = None,
-            proxies: dict = None,
+            proxies: str | dict = None,
             timezone: str = "Asia/Shanghai",
             database_file_path: str = None,
+            telegram_proxy: str | dict = None,
+            sync_day: str = "monday",
+            sync_time: str = "09:30",
+            cleanup_time: str = "09:00",
+            cleanup_keep_seconds: float | int = 86400,
         ):
         self.bot = bot
 
@@ -65,6 +70,7 @@ class Tasks:
             headers = headers,
             proxies = proxies,
             database_file_path = database_file_path,
+            telegram_proxy = telegram_proxy,
         )
         self.Pixiv = self.Syncher.Pixiv
         self.Teleg = self.Syncher.Teleg
@@ -79,10 +85,18 @@ class Tasks:
         self.manual_lock = threading.RLock()
 
         # 设置并启动定时任务：包括定时同步任务和定时清理任务
-        schedule.every().monday.at("09:30", pytz.timezone(timezone)).do(
-            self.syncOnSchedule, allowed_telegram_users)
-        schedule.every().day.at("09:00", pytz.timezone(timezone)).do(
-            self.removeOutDatedFiles, self.SAVE_PATH, 86400)
+        tz = pytz.timezone(timezone)
+        valid_weekdays = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday')
+        sync_day_key = (sync_day or 'monday').strip().lower()
+        if sync_day_key in ('daily', 'day'):
+            schedule.every().day.at(sync_time, tz).do(self.syncOnSchedule, allowed_telegram_users)
+        elif sync_day_key in valid_weekdays:
+            getattr(schedule.every(), sync_day_key).at(sync_time, tz).do(
+                self.syncOnSchedule, allowed_telegram_users)
+        else:
+            raise ValueError(f"无效的定时同步周期 syncDay：{sync_day}，应为 monday~sunday 或 daily。")
+        schedule.every().day.at(cleanup_time, tz).do(
+            self.removeOutDatedFiles, self.SAVE_PATH, cleanup_keep_seconds)
         self.thread_scheduled_tasks = threading.Thread(
             target=self.runSchedule, args=(self.event_stop_scheduled_tasks,))
         self.thread_scheduled_tasks.start()

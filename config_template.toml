@@ -5,10 +5,12 @@ logFile = './log/px2tg.log'
 userID = 100000000 # Pixiv user ID              #修改这里
 headers.User-Agent = 'User-Agent'               #修改这里
 headers.Cookie = 'Cookie'                       #修改这里
+proxy = ''                                      #可选，Pixiv 代理地址（如 'http://host.docker.internal:7890'），留空直连
 
 [telegram]
 botToken = 'BOT_TOKEN_HERE'                     #修改这里
 customApiServerURL = 'http://caddy:80/'         #Docker 内部地址；宿主机直连改为 'http://localhost:8081/'；使用官方服务器改为 null
+proxy = ''                                      #可选，仅在使用官方 Bot API 服务器（customApiServerURL = null）时生效；本地 Bot API 请留空
 allowedUsers = [123456789]                      #修改这里
 [telegram.archiveChatIDs]
 channel = -1001234567890                        #修改这里
@@ -21,3 +23,9 @@ databaseFile = './metadata/pixar2tele.db'
 metadataFile = './metadata/metadata.json'       #旧版数据文件路径（首次启动自动迁移至 SQLite 后保留作备份）
 recordsFile = './metadata/records.csv'          #旧版记录文件路径（首次启动自动迁移至 SQLite 后保留作备份）
 err404Picture = './pixiv404.png'
+
+[schedule]
+syncDay = 'monday'                              #每周全量同步的星期（monday~sunday，或 'daily' 表示每天）
+syncTime = '09:30'                              #定时全量同步时间（HH:MM）
+cleanupTime = '09:00'                           #每日定时清理原图缓存时间（HH:MM）
+cleanupKeepSeconds = 86400                      #本地原图缓存保留时长（秒，默认 86400 即 1 天）

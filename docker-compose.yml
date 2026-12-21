@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     depends_on:
       - caddy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./config.toml:/app/config.toml
       - ./metadata:/app/metadata

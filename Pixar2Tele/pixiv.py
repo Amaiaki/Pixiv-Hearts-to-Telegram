@@ -9,7 +9,7 @@ import zipfile
 import requests
 import imageio.v2 as imageio
 
-from .utils import autoRetry, PixivAuthError
+from .utils import autoRetry, PixivAuthError, normalizeProxies
 
 
 
@@ -24,7 +24,7 @@ class PixivTools:
         self.USER_ID = pixiv_user_id
         self.SAVE_PATH = save_path
         self.HEADERS = headers.copy() if headers else dict()
-        self.PROXIES = proxies
+        self.PROXIES = normalizeProxies(proxies)
         
         self.ILLUST_TYPE_DICT = {0:'插画', 1:'漫画', 2:'动图', 3:'小说'}
 

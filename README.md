@@ -18,9 +18,9 @@
 
 复制 `config_template.toml` 为 `config.toml`，填入以下信息：
 
-- **Pixiv** — 用户 ID（个人主页 URL 中的数字）、浏览器 Cookie（含 `PHPSESSID`）
-- **Telegram** — Bot Token（@BotFather 获取）、允许使用的用户 ID、频道/群组 ID
-- **时区、文件路径** 等
+- **Pixiv** — 用户 ID（个人主页 URL 中的数字）、浏览器 Cookie（含 `PHPSESSID`）、可选独立代理 `proxy`
+- **Telegram** — Bot Token（@BotFather 获取）、允许使用的用户 ID、频道/群组 ID、可选代理 `proxy`
+- **时区、文件路径、定时调度**（`[schedule]` 可自定义全量同步周期/时间与缓存清理策略，省略则使用默认值）
 
 ### 2. 运行
 
@@ -72,7 +72,9 @@ docker-compose.yml     # 含本地 MTProto API 的部署方案
 
 - `config.toml` 包含敏感凭据，**不要**提交到版本控制
 - 注意 Pixiv 访问频率限制，建议同步间隔不小于 2.8 秒
-- 若网络受限，可配置代理
+- **代理说明**：
+  - `[pixiv].proxy` 用于 Pixiv 接口与原图下载；Docker 容器内访问宿主机代理请填写 `http://host.docker.internal:<端口>`（宿主机代理需允许局域网连接）
+  - `[telegram].proxy` 仅在直连官方 Bot API（`customApiServerURL = null`）时生效；使用本地 Bot API（`http://caddy:80/`）时应保持留空（容器内网直连，而 `telegram-bot-api` 连 Telegram 官方服务器需依赖宿主机 TUN/透明代理或海外节点）
 
 ## 许可证
 

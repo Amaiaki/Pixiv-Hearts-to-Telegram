@@ -36,8 +36,9 @@ class Syncher:
             save_path: str = './我的Pixiv公开收藏夹',
             temp_path: str = './temp',
             headers: dict = None,
-            proxies: dict = None,
+            proxies: str | dict = None,
             database_file_path: str = None,
+            telegram_proxy: str | dict = None,
         ):
         self.bot = bot
 
@@ -76,6 +77,7 @@ class Syncher:
             dustbin_id=dustbin_id, 
             temp_path=self.TEMP_PATH, 
             custom_api_server_url=custom_api_server_url,
+            proxy=telegram_proxy,
         )
 
         # 日志
