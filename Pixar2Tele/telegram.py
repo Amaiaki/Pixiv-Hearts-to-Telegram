@@ -1,8 +1,8 @@
 import os
 import re
 import time
-import shutil
 import logging
+import tempfile
 import subprocess
 
 from PIL import Image, ImageFile, ImageSequence
@@ -34,7 +34,7 @@ class TelegramTools:
         self.MAX_PHOTO_DIM = 2160
         self.MAX_PHOTO_FILE_SIZE = 8 * 1000 * 1000
 
-        if not os.path.exists(temp_path): os.mkdir(temp_path)
+        os.makedirs(temp_path, exist_ok=True)
 
         # 使用自定义 API 服务器
         if isinstance(custom_api_server_url, str) and custom_api_server_url:
@@ -82,17 +82,19 @@ class TelegramTools:
                 self.logger.error(f"图片描述更新失败，图片描述：\n{caption}\n报错：{e}")
                 raise e
         else:
-            file_ext = os.path.splitext(photo_path)[1]
-            resized_path = os.path.join(self.TEMP_PATH, f'temp{file_ext}')
-            photo_path = self.resizePicture(
-                input_path=photo_path, resized_path=resized_path,
-                to_file_size=self.MAX_PHOTO_FILE_SIZE, to_photo_dim=self.MAX_PHOTO_DIM,
-            )
-            try: autoRetry(editMessagePhoto, base_delay=2.8)(
-                self.bot, chat_id, message_id, photo_path, caption, parse_mode)
-            except Exception as e:
-                self.logger.error(f"带图消息更新失败，图片描述：\n{caption}\n报错：{e}")
-                raise e
+            os.makedirs(self.TEMP_PATH, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.TEMP_PATH) as tmp_dir:
+                file_ext = os.path.splitext(photo_path)[1]
+                resized_path = os.path.join(tmp_dir, f'cover{file_ext}')
+                photo_path = self.resizePicture(
+                    input_path=photo_path, resized_path=resized_path,
+                    to_file_size=self.MAX_PHOTO_FILE_SIZE, to_photo_dim=self.MAX_PHOTO_DIM,
+                )
+                try: autoRetry(editMessagePhoto, base_delay=2.8)(
+                    self.bot, chat_id, message_id, photo_path, caption, parse_mode)
+                except Exception as e:
+                    self.logger.error(f"带图消息更新失败，图片描述：\n{caption}\n报错：{e}")
+                    raise e
 
 
     def sendPhoto2Channel(
@@ -112,21 +114,23 @@ class TelegramTools:
             with open(photo_path, 'rb') as photo:
                 return bot.send_photo(chat_id, photo, caption, parse_mode)
         
-        file_ext = os.path.splitext(photo_path)[1]
-        resized_path = os.path.join(self.TEMP_PATH, f'temp{file_ext}')
-        photo_path = self.resizePicture(
-            input_path=photo_path, resized_path=resized_path,
-            to_file_size=self.MAX_PHOTO_FILE_SIZE, to_photo_dim=self.MAX_PHOTO_DIM,
-        )
-        
         if chat_group_id is not None:
             # 发送测试消息，获取讨论群在发送封面前的最新message_id
             group_msg_before_photo = autoRetry(self.bot.send_message)(chat_group_id, '.')
             autoRetry(self.bot.delete_message)(chat_group_id, group_msg_before_photo.id)
-        
-        # 发送封面，此后报错将需要立刻删除频道消息
-        channel_msg = autoRetry(sendPhoto, base_delay=retry_gap_time)(
-            self.bot, channel_id, photo_path, caption, parse_mode)
+
+        # 使用独立临时目录缩放并发送封面，避免并发覆盖与临时文件残留
+        os.makedirs(self.TEMP_PATH, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.TEMP_PATH) as tmp_dir:
+            file_ext = os.path.splitext(photo_path)[1]
+            resized_path = os.path.join(tmp_dir, f'cover{file_ext}')
+            photo_path = self.resizePicture(
+                input_path=photo_path, resized_path=resized_path,
+                to_file_size=self.MAX_PHOTO_FILE_SIZE, to_photo_dim=self.MAX_PHOTO_DIM,
+            )
+            # 发送封面，此后报错将需要立刻删除频道消息
+            channel_msg = autoRetry(sendPhoto, base_delay=retry_gap_time)(
+                self.bot, channel_id, photo_path, caption, parse_mode)
 
         # 如果有讨论群组
         if chat_group_id is None: return channel_msg.id
@@ -175,12 +179,9 @@ class TelegramTools:
         if os.stat(file_path).st_size >= self.MAX_DOCUMENT_SIZE:
             msg_ids = []
 
-            zip_path = os.path.join(self.TEMP_PATH, 'zip')
-            if os.path.exists(zip_path): shutil.rmtree(zip_path)
-            os.makedirs(zip_path, exist_ok=True)
-            zip_file_path = os.path.join(zip_path, f'{os.path.basename(file_path)}.zip')
-
-            try:
+            os.makedirs(self.TEMP_PATH, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.TEMP_PATH) as zip_path:
+                zip_file_path = os.path.join(zip_path, f'{os.path.basename(file_path)}.zip')
                 subprocess.run(
                     ['zip', '-r', '-s', f'{self.MAX_DOCUMENT_SIZE // (1024**2)}M',
                         zip_file_path, file_path],
@@ -194,9 +195,6 @@ class TelegramTools:
                         self.bot, chat_id, volume_path, reply_to_msg_id)
                     msg_ids.append(msg.id)
                     time.sleep(gap_time_for_sending_zip_volumes)
-            finally:
-                # 移除本地压缩包
-                shutil.rmtree(zip_path, ignore_errors=True)
 
             return msg_ids
         

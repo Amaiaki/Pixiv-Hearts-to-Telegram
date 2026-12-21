@@ -17,6 +17,7 @@ dustbin = -1001122334455                        #修改这里
 
 [paths]
 artworkSave = './我的Pixiv公开收藏夹'
-metadataFile = './metadata/metadata.json'
-recordsFile = './metadata/records.csv'
+databaseFile = './metadata/pixar2tele.db'
+metadataFile = './metadata/metadata.json'       #旧版数据文件路径（首次启动自动迁移至 SQLite 后保留作备份）
+recordsFile = './metadata/records.csv'          #旧版记录文件路径（首次启动自动迁移至 SQLite 后保留作备份）
 err404Picture = './pixiv404.png'

@@ -9,43 +9,18 @@ import threading
 
 from math import ceil
 from threading import Event
-from datetime import datetime
 from telebot import TeleBot, types
 from telebot.types import Message, CallbackQuery
 
-from .utils import autoRetry, logIfError
 from .syncher import Syncher
+from .utils import autoRetry, logIfError
+from .models import validateArtworkDict
 
 
 
 class Tasks:
     '''
-    - 元数据的格式：
-    ```
-    {
-        "<pixiv_artwork_id>": {
-            "id": <pixiv_artwork_id: int>,
-            "illustType": <: int>,
-            "pageCount": <: int>,
-            "title": <: str>,
-            "tags": <: list[str]>,
-            "createDate": <: str>,
-            "updateDate": <: str>,
-            "authorScreenName": <author_screen_name: str>,
-            "authorUserId": <author_user_id: int>,
-            "bookmarkTags": <: list[str]>,
-            "referer": "https://www.pixiv.net/artworks/<pixiv_artwork_id>",
-            "pages": <["<page_0_file_name>", "<page_1_file_name>", ...]>,
-            "existence": <: bool>,
-            "version": <: int>,
-            "channelMessageId": <: int>,
-            "groupMessageId": <: int>,
-            "groupDocumentMessageIds": <: list[int]>,
-        },
-        ...
-    }
-    ```
-    - 同步记录表的列：`'syncNo', 'id', 'existence'`
+    任务调度与 Telegram 手动交互管理。元数据结构见 `Pixar2Tele.models.ArtworkMeta`。
     '''
     def __init__(
             self,
@@ -56,14 +31,15 @@ class Tasks:
             channel_id: int,
             group_id: int,
             dustbin_id: int,
-            metadata_file_path: str,
-            records_file_path: str,
-            err404_cover_file_path: str,
-            save_path: str,
-            temp_path: str,
-            headers: dict,
+            metadata_file_path: str = None,
+            records_file_path: str = None,
+            err404_cover_file_path: str = './pixiv404.png',
+            save_path: str = './我的Pixiv公开收藏夹',
+            temp_path: str = './temp',
+            headers: dict = None,
             proxies: dict = None,
             timezone: str = "Asia/Shanghai",
+            database_file_path: str = None,
         ):
         self.bot = bot
 
@@ -75,7 +51,7 @@ class Tasks:
 
         self.Syncher = Syncher(
             bot = bot,
-            custom_api_server_url=custom_api_server_url,
+            custom_api_server_url = custom_api_server_url,
             pixiv_user_id = pixiv_user_id,
             channel_id = channel_id,
             group_id = group_id,
@@ -87,6 +63,7 @@ class Tasks:
             temp_path = temp_path,
             headers = headers,
             proxies = proxies,
+            database_file_path = database_file_path,
         )
         self.Pixiv = self.Syncher.Pixiv
         self.Teleg = self.Syncher.Teleg
@@ -95,6 +72,10 @@ class Tasks:
         self.event_stop_triggered_synchronizing = threading.Event()
         self.event_stop_scheduled_tasks = threading.Event()
         self.event_stop_manual_tasks = threading.Event()
+
+        # 并发锁：sync_lock 互斥定时/触发同步任务；manual_lock 保护手动任务状态
+        self.sync_lock = threading.Lock()
+        self.manual_lock = threading.RLock()
 
         # 设置并启动定时任务：包括定时同步任务和定时清理任务
         schedule.every().monday.at("09:30", pytz.timezone(timezone)).do(
@@ -108,8 +89,6 @@ class Tasks:
         # 设置触发同步任务
         self.thread_triggered_synchronizing = threading.Thread(
             target=self.syncByTriggered, args=([],))
-        # 防止其他同步任务和触发同步任务同时进行
-        self.is_synchronizing_by_triggered = False
 
         # 防止两个手动任务同时进行
         self.manual_artwork_info = None
@@ -153,20 +132,27 @@ class Tasks:
     
 
     def syncOnSchedule(self, feedback_chat_ids: list[int|str]):
-        # 防止与触发同步任务冲突
-        if self.is_synchronizing_by_triggered:
+        # 使用互斥锁防止与触发同步任务冲突
+        if not self.sync_lock.acquire(blocking=False):
             for chat_id in feedback_chat_ids:
                 autoRetry(self.bot.send_message)(
-                    chat_id, '已取消本次同步任务，因为当前有触发同步任务。')
+                    chat_id, '已取消本次同步任务，因为当前已有同步任务正在运行。')
             return False
         # 开始同步
-        self.logger.info("[定时同步] 启动定时同步任务。")
-        logIfError(self.logger, self.syncTask)(
-            self.event_stop_scheduled_tasks, feedback_chat_ids)
-        self.logger.info("[定时同步] 定时同步任务完成。")
+        try:
+            self.logger.info("[定时同步] 启动定时同步任务。")
+            logIfError(self.logger, self.syncTask)(
+                self.event_stop_scheduled_tasks, feedback_chat_ids)
+            self.logger.info("[定时同步] 定时同步任务完成。")
+        finally: self.sync_lock.release()
     
 
     def removeOutDatedFiles(self, dir: str, time2live: float, stop_event: Event = None):
+        with self.manual_lock:
+            has_manual_task = (self.manual_artwork_info is not None)
+        if self.sync_lock.locked() or has_manual_task:
+            self.logger.info("[清理过期文件] 当前有同步或手动任务正在运行，跳过本次清理。")
+            return
         if not os.path.exists(dir):
             self.logger.info(f"[清理过期文件] 目录 \"{dir}\" 不存在，跳过清理。")
             return
@@ -187,12 +173,17 @@ class Tasks:
     
 
     def syncByTriggered(self, feedback_chat_ids: list[int|str]):
-        self.is_synchronizing_by_triggered = True
-        self.logger.info("[触发式同步] 启动触发式同步任务。")
-        logIfError(self.logger, self.syncTask)(
-            self.event_stop_triggered_synchronizing, feedback_chat_ids)
-        self.logger.info("[触发式同步] 触发式同步任务完成。")
-        self.is_synchronizing_by_triggered = False
+        if not self.sync_lock.acquire(blocking=False):
+            for chat_id in feedback_chat_ids:
+                autoRetry(self.bot.send_message)(
+                    chat_id, '当前已有同步任务正在运行，请稍后再试。')
+            return False
+        try:
+            self.logger.info("[触发式同步] 启动触发式同步任务。")
+            logIfError(self.logger, self.syncTask)(
+                self.event_stop_triggered_synchronizing, feedback_chat_ids)
+            self.logger.info("[触发式同步] 触发式同步任务完成。")
+        finally: self.sync_lock.release()
     
 
     def syncTask(self, stop_event: Event, feedback_chat_ids: list[int|str]):
@@ -225,8 +216,9 @@ class Tasks:
         self.event_stop_triggered_synchronizing.clear()
         self.event_stop_manual_tasks.clear()
         # 清理手动任务状态与等待中的步骤处理器
-        self.manual_artwork_info = None
-        self.manual_task_mode = None
+        with self.manual_lock:
+            self.manual_artwork_info = None
+            self.manual_task_mode = None
         chat_ids = set(self.ALLOWED_TELEGRAM_USERS)
         if chat_id is not None: chat_ids.add(chat_id)
         for cid in chat_ids: self.bot.clear_step_handler_by_chat_id(cid)
@@ -253,7 +245,9 @@ class Tasks:
         if int(call.from_user.id) not in self.ALLOWED_TELEGRAM_USERS:
             autoRetry(self.bot.answer_callback_query)(call.id, "你没有权限使用这个机器人。")
             return False
-        if self.manual_artwork_info is None or self.manual_task_mode != expected_mode:
+        with self.manual_lock:
+            is_valid = (self.manual_artwork_info is not None and self.manual_task_mode == expected_mode)
+        if not is_valid:
             autoRetry(self.bot.answer_callback_query)(call.id, "当前没有进行中的手动任务。")
             return False
         autoRetry(self.bot.answer_callback_query)(call.id)
@@ -262,9 +256,11 @@ class Tasks:
 
     def completeInput(self, call: CallbackQuery):
         if not self.checkManualCallbackAccess(call, 'input'): return
-        artwork_info = self.manual_artwork_info
-        self.manual_artwork_info = None
-        self.manual_task_mode = None
+        with self.manual_lock:
+            artwork_info = self.manual_artwork_info
+            self.manual_artwork_info = None
+            self.manual_task_mode = None
+        if artwork_info is None: return
         status = self.Syncher.manuallyInputArtwork(artwork_info)
         if status:
             autoRetry(self.bot.edit_message_text)(
@@ -276,8 +272,9 @@ class Tasks:
 
     def cancelInput(self, call: CallbackQuery):
         if not self.checkManualCallbackAccess(call, 'input'): return
-        self.manual_artwork_info = None
-        self.manual_task_mode = None
+        with self.manual_lock:
+            self.manual_artwork_info = None
+            self.manual_task_mode = None
         self.bot.clear_step_handler_by_chat_id(call.message.chat.id)
         autoRetry(self.bot.edit_message_text)(
             "❌ 已取消此次作品输入。", call.message.chat.id, call.message.id)
@@ -285,40 +282,45 @@ class Tasks:
 
     def goOnInput(self, call: CallbackQuery):
         if not self.checkManualCallbackAccess(call, 'input'): return
+        with self.manual_lock:
+            pages_len = len(self.manual_artwork_info.get('pages', [])) if self.manual_artwork_info else 0
         part_no_str = re.search(r'p(\d+)', call.message.text)
-        part_no = part_no_str.group(1) if part_no_str else len(self.manual_artwork_info.get('pages', []))
+        part_no = part_no_str.group(1) if part_no_str else pages_len
         autoRetry(self.bot.edit_message_text)(f"➡️ 继续上传作品原图p{part_no}：", 
             call.message.chat.id, call.message.id)
         self.bot.register_next_step_handler(call.message, self.processInputPages)
 
 
     def processInputPages(self, message: Message):
-        if self.manual_artwork_info is None or self.manual_task_mode != 'input': return
-        if message.text and message.text.strip() == '/cancel':
-            self.manual_artwork_info = None
-            self.manual_task_mode = None
-            autoRetry(self.bot.send_message)(message.chat.id, "✅ 已取消当前手动输入任务。")
-            return
-
-        artwork_id = self.manual_artwork_info['id']
-        part_no = len(self.manual_artwork_info['pages'])
-        version = self.manual_artwork_info['version']
+        with self.manual_lock:
+            if self.manual_artwork_info is None or self.manual_task_mode != 'input': return
+            if message.text and message.text.strip() == '/cancel':
+                self.manual_artwork_info = None
+                self.manual_task_mode = None
+                autoRetry(self.bot.send_message)(message.chat.id, "✅ 已取消当前手动输入任务。")
+                return
+            artwork_id = self.manual_artwork_info['id']
+            part_no = len(self.manual_artwork_info['pages'])
+            version = self.manual_artwork_info['version']
+            illust_type = self.manual_artwork_info['illustType']
 
         try:
-            if self.manual_artwork_info['illustType'] == 2:
+            if illust_type == 2:
                 file_stem = f"{artwork_id}_v{version}"
             else: file_stem = f"{artwork_id}_p{part_no}_v{version}"
-            self.manual_artwork_info['pages'].append(
-                self.Teleg.downloadFile(message, self.SAVE_PATH, file_stem)
-            )
+            file_name = self.Teleg.downloadFile(message, self.SAVE_PATH, file_stem)
         except Exception as e:
             self.logger.error(f"[手动输入作品] 原图下载失败：{artwork_id}_p{part_no}")
             autoRetry(self.bot.send_message)(message.chat.id, "❗原图下载失败，此次输入取消。")
-            self.manual_artwork_info = None
-            self.manual_task_mode = None
+            with self.manual_lock:
+                self.manual_artwork_info = None
+                self.manual_task_mode = None
             raise e
         
-        next_part_no = len(self.manual_artwork_info['pages'])
+        with self.manual_lock:
+            if self.manual_artwork_info is None or self.manual_task_mode != 'input': return
+            self.manual_artwork_info['pages'].append(file_name)
+            next_part_no = len(self.manual_artwork_info['pages'])
         autoRetry(self.bot.send_message)(chat_id = message.chat.id, 
             reply_markup = self.finishProcessingPagesMarkup("Input"), parse_mode = 'HTML',
             text = f"<code>pages</code> 点击「➡️ 继续」后上传作品原图p{next_part_no}：")
@@ -326,9 +328,11 @@ class Tasks:
 
     def completeModification(self, call: CallbackQuery):
         if not self.checkManualCallbackAccess(call, 'modify'): return
-        artwork_info = self.manual_artwork_info
-        self.manual_artwork_info = None
-        self.manual_task_mode = None
+        with self.manual_lock:
+            artwork_info = self.manual_artwork_info
+            self.manual_artwork_info = None
+            self.manual_task_mode = None
+        if artwork_info is None: return
         status = self.Syncher.manuallyModifyArtwork(artwork_info)
         if status:
             autoRetry(self.bot.edit_message_text)(
@@ -340,8 +344,9 @@ class Tasks:
 
     def cancelModification(self, call: CallbackQuery):
         if not self.checkManualCallbackAccess(call, 'modify'): return
-        self.manual_artwork_info = None
-        self.manual_task_mode = None
+        with self.manual_lock:
+            self.manual_artwork_info = None
+            self.manual_task_mode = None
         self.bot.clear_step_handler_by_chat_id(call.message.chat.id)
         autoRetry(self.bot.edit_message_text)(
             "❌ 已取消此次元数据修改。", call.message.chat.id, call.message.id)
@@ -349,190 +354,104 @@ class Tasks:
 
     def goOnModification(self, call: CallbackQuery):
         if not self.checkManualCallbackAccess(call, 'modify'): return
+        with self.manual_lock:
+            pages_len = len(self.manual_artwork_info.get('pages', [])) if self.manual_artwork_info else 0
         part_no_str = re.search(r'p(\d+)', call.message.text)
-        part_no = part_no_str.group(1) if part_no_str else len(self.manual_artwork_info.get('pages', []))
+        part_no = part_no_str.group(1) if part_no_str else pages_len
         autoRetry(self.bot.edit_message_text)(f"➡️ 继续上传作品原图p{part_no}：", 
             call.message.chat.id, call.message.id)
         self.bot.register_next_step_handler(call.message, self.processModifyPages)
 
 
     def processModifyPages(self, message: Message):
-        if self.manual_artwork_info is None or self.manual_task_mode != 'modify': return
-        if message.text and message.text.strip() == '/cancel':
-            self.manual_artwork_info = None
-            self.manual_task_mode = None
-            autoRetry(self.bot.send_message)(message.chat.id, "✅ 已取消当前手动修改任务。")
-            return
-
-        artwork_id = self.manual_artwork_info['id']
-        if 'pages' not in self.manual_artwork_info: self.manual_artwork_info['pages'] = []
-        part_no = len(self.manual_artwork_info['pages'])
-        if 'version' not in self.manual_artwork_info:
-            autoRetry(self.bot.send_message)(chat_id = message.chat.id, parse_mode = 'HTML',
-                text = "❗<code>version</code> 缺失，无法上传原图，作品修改失败。")
-            self.manual_artwork_info = None
-            self.manual_task_mode = None
-            return
-        else: version = self.manual_artwork_info['version']
-        if 'illustType' not in self.manual_artwork_info:
-            autoRetry(self.bot.send_message)(chat_id = message.chat.id, parse_mode = 'HTML',
-                text = "❗<code>illustType</code> 缺失，无法上传原图，作品修改失败。")
-            self.manual_artwork_info = None
-            self.manual_task_mode = None
-            return
-        else: is_gif = (self.manual_artwork_info['illustType'] == 2)
+        with self.manual_lock:
+            if self.manual_artwork_info is None or self.manual_task_mode != 'modify': return
+            if message.text and message.text.strip() == '/cancel':
+                self.manual_artwork_info = None
+                self.manual_task_mode = None
+                autoRetry(self.bot.send_message)(message.chat.id, "✅ 已取消当前手动修改任务。")
+                return
+            artwork_id = self.manual_artwork_info['id']
+            if 'pages' not in self.manual_artwork_info: self.manual_artwork_info['pages'] = []
+            part_no = len(self.manual_artwork_info['pages'])
+            if 'version' not in self.manual_artwork_info:
+                autoRetry(self.bot.send_message)(chat_id = message.chat.id, parse_mode = 'HTML',
+                    text = "❗<code>version</code> 缺失，无法上传原图，作品修改失败。")
+                self.manual_artwork_info = None
+                self.manual_task_mode = None
+                return
+            else: version = self.manual_artwork_info['version']
+            if 'illustType' not in self.manual_artwork_info:
+                autoRetry(self.bot.send_message)(chat_id = message.chat.id, parse_mode = 'HTML',
+                    text = "❗<code>illustType</code> 缺失，无法上传原图，作品修改失败。")
+                self.manual_artwork_info = None
+                self.manual_task_mode = None
+                return
+            else: is_gif = (self.manual_artwork_info['illustType'] == 2)
 
         try:
-            self.manual_artwork_info['pages'].append(
-                self.Teleg.downloadFile(message, self.SAVE_PATH,
+            file_name = self.Teleg.downloadFile(message, self.SAVE_PATH,
                 f"{artwork_id}_v{version}" if is_gif else f"{artwork_id}_p{part_no}_v{version}")
-            )
         except Exception as e:
             self.logger.error(f"[手动修改作品] 原图下载失败：{artwork_id}_p{part_no}")
             autoRetry(self.bot.send_message)(message.chat.id, "❗原图下载失败，此次修改取消。")
-            self.manual_artwork_info = None
-            self.manual_task_mode = None
+            with self.manual_lock:
+                self.manual_artwork_info = None
+                self.manual_task_mode = None
             raise e
         
-        next_part_no = len(self.manual_artwork_info['pages'])
+        with self.manual_lock:
+            if self.manual_artwork_info is None or self.manual_task_mode != 'modify': return
+            self.manual_artwork_info['pages'].append(file_name)
+            next_part_no = len(self.manual_artwork_info['pages'])
         autoRetry(self.bot.send_message)(chat_id = message.chat.id, 
             reply_markup = self.finishProcessingPagesMarkup("Modification"), parse_mode = 'HTML',
             text = f"<code>pages</code> 点击「➡️ 继续」后上传作品原图p{next_part_no}：")
         
 
     def manuallyInputArtwork(self, message: Message):
-        '''手动输入作品。
-        ```
-        {
-            "id": <pixiv_artwork_id: str>,
-            "illustType": <: int>,
-            "title": <: str>,
-            "tags": <: list[str]>,
-            "createDate": <: str>,
-            "updateDate": <: str>,
-            "authorScreenName": <author_screen_name: str>,
-            "authorUserId": <author_user_id: str>,
-            "bookmarkTags": <: list[str]>,
-            "version": <: int>,
-            "pages": <["<page_0_file_name>", "<page_1_file_name>", ...]>,
-            "existence": <: bool>
-        }
-        ```'''
+        '''手动输入作品。字段说明见 `Pixar2Tele.models.ArtworkMeta`。'''
         def processMeta(message: Message):
-            if self.manual_artwork_info is None or self.manual_task_mode != 'input': return
+            with self.manual_lock:
+                if self.manual_artwork_info is None or self.manual_task_mode != 'input': return
             try: info = dict(tomlkit.loads(message.text))
             except Exception as e:
                 self.logger.warning(f"[手动输入作品] 元数据无法解析为 Toml 格式：\n{message.text}\n报错：{e}")
                 autoRetry(self.bot.send_message)(chat_id=message.chat.id, parse_mode='HTML',
-                    text=f"❗元数据不是 Toml 格式，作品输入取消。")
-                self.manual_artwork_info = None
-                self.manual_task_mode = None
+                    text="❗元数据不是 Toml 格式，作品输入取消。")
+                with self.manual_lock:
+                    self.manual_artwork_info = None
+                    self.manual_task_mode = None
                 return
 
-            error_key = None
-            for _ in range(1):
-                if 'id' in info and isinstance(info['id'], str):
-                    if self.Syncher.isArtworkRecorded(info['id']):
-                        autoRetry(self.bot.send_message)(
-                            message.chat.id, "❌ 已有相同 id 的作品存在。")
-                        error_key = 'id'
-                        continue
-                    else: self.manual_artwork_info['id'] = info['id']
-                else:
-                    error_key = 'id'
-                    continue
-
-                if ('illustType' in info and isinstance(info['illustType'], int) 
-                and 0 <= info['illustType'] <= 2):
-                    self.manual_artwork_info['illustType'] = info['illustType']
-                else:
-                    error_key = 'illustType'
-                    continue
-
-                if 'title' in info and isinstance(info['title'], str):
-                    self.manual_artwork_info['title'] = info['title']
-                else:
-                    error_key = 'title'
-                    continue
-
-                if ('tags' in info and isinstance(info['tags'], list) 
-                and all(isinstance(tag, str) for tag in info['tags'])):
-                    self.manual_artwork_info['tags'] = info['tags']
-                else:
-                    error_key = 'tags'
-                    continue
-
-                if 'createDate' in info:
-                    try:
-                        datetime.strptime(info['createDate'], "%Y-%m-%dT%H:%M:%S+09:00")
-                        self.manual_artwork_info['createDate'] = info['createDate']
-                    except ValueError:
-                        error_key = 'createDate'
-                        continue
-                else:
-                    error_key = 'createDate'
-                    continue
-
-                if 'updateDate' in info:
-                    try:
-                        datetime.strptime(info['updateDate'], "%Y-%m-%dT%H:%M:%S+09:00")
-                        self.manual_artwork_info['updateDate'] = info['updateDate']
-                    except ValueError:
-                        error_key = 'updateDate'
-                        continue
-                else:
-                    error_key = 'updateDate'
-                    continue
-
-                if 'authorScreenName' in info and isinstance(info['authorScreenName'], str):
-                    self.manual_artwork_info['authorScreenName'] = info['authorScreenName']
-                else:
-                    error_key = 'authorScreenName'
-                    continue
-
-                if 'authorUserId' in info and isinstance(info['authorUserId'], str):
-                    self.manual_artwork_info['authorUserId'] = info['authorUserId']
-                else:
-                    error_key = 'authorUserId'
-                    continue
-
-                if ('bookmarkTags' in info and isinstance(info['bookmarkTags'], list) 
-                and all(isinstance(tag, str) for tag in info['bookmarkTags'])):
-                    self.manual_artwork_info['bookmarkTags'] = info['bookmarkTags']
-                else:
-                    error_key = 'bookmarkTags'
-                    continue
-
-                if 'version' in info and isinstance(info['version'], int) and info['version'] >= 0:
-                    self.manual_artwork_info['version'] = info['version']
-                else:
-                    error_key = 'version'
-                    continue
-
-                if 'existence' in info and isinstance(info['existence'], bool):
-                    self.manual_artwork_info['existence'] = info['existence']
-                else:
-                    error_key = 'existence'
-                    continue
-
-                break
-
-            else:
+            validated, error_key = validateArtworkDict(info, require_all=True)
+            if error_key is not None:
                 autoRetry(self.bot.send_message)(chat_id=message.chat.id, parse_mode='HTML',
                     text=f"❗<code>{error_key}</code> 有误或缺失，作品输入失败。")
-                self.manual_artwork_info = None
-                self.manual_task_mode = None
+                with self.manual_lock:
+                    self.manual_artwork_info = None
+                    self.manual_task_mode = None
                 return
-            
-            self.manual_artwork_info['pages'] = []
+
+            if self.Syncher.isArtworkRecorded(validated['id']):
+                autoRetry(self.bot.send_message)(message.chat.id, "❌ 已有相同 id 的作品存在。")
+                with self.manual_lock:
+                    self.manual_artwork_info = None
+                    self.manual_task_mode = None
+                return
+
+            with self.manual_lock:
+                if self.manual_artwork_info is None or self.manual_task_mode != 'input': return
+                self.manual_artwork_info = validated
+                self.manual_artwork_info['pages'] = []
             autoRetry(self.bot.send_message)(chat_id = message.chat.id, 
                 reply_markup = self.finishProcessingPagesMarkup("Input"), parse_mode = 'HTML',
                 text = f"<code>pages</code> 点击「➡️ 继续」后上传作品原图p0：")
         
-        if self.manual_artwork_info is not None:
-            autoRetry(self.bot.send_message)(message.chat.id, "当前有其他手动任务，请稍后再试。")
-            return
-        else:
+        with self.manual_lock:
+            if self.manual_artwork_info is not None:
+                autoRetry(self.bot.send_message)(message.chat.id, "当前有其他手动任务，请稍后再试。")
+                return
             self.manual_artwork_info = dict()
             self.manual_task_mode = 'input'
         autoRetry(self.bot.send_message)(
@@ -548,114 +467,47 @@ class Tasks:
     
 
     def manuallyModifyArtwork(self, message: Message):
-        '''手动修改作品。
-        ```
-        {
-            "id": <pixiv_artwork_id: str>, #NOTE: Required
-            "illustType": <: int>,
-            "title": <: str>,
-            "tags": <: list[str]>,
-            "createDate": <: str>,
-            "updateDate": <: str>,
-            "authorScreenName": <author_screen_name: str>,
-            "authorUserId": <author_user_id: str>,
-            "bookmarkTags": <: list[str]>,
-            "version": <: int>,
-            "pages": <["<page_0_file_name>", "<page_1_file_name>", ...]>,
-            "existence": <: bool>
-        }
-        ```'''
+        '''手动修改作品。字段说明见 `Pixar2Tele.models.ArtworkMeta`。'''
         def processMeta(message: Message):
-            if self.manual_artwork_info is None or self.manual_task_mode != 'modify': return
+            with self.manual_lock:
+                if self.manual_artwork_info is None or self.manual_task_mode != 'modify': return
             try: info = dict(tomlkit.loads(message.text))
             except Exception as e:
                 self.logger.warning(f"[手动修改作品] 元数据无法解析为 Toml 格式：\n{message.text}\n报错：{e}")
                 autoRetry(self.bot.send_message)(chat_id=message.chat.id, parse_mode='HTML',
-                    text=f"❗元数据不是 Toml 格式，作品修改取消。")
-                self.manual_artwork_info = None
-                self.manual_task_mode = None
-                return
-
-            if 'id' not in info:
-                autoRetry(self.bot.send_message)(chat_id=message.chat.id, parse_mode='HTML',
-                    text=f"❗<code>id</code> 缺失，作品修改失败。")
-                self.manual_artwork_info = None
-                self.manual_task_mode = None
-                return
-
-            error_key = None
-            for key in info.keys():
-                match key:
-                    case 'id':
-                        if isinstance(info['id'], str):
-                            if self.Syncher.isArtworkRecorded(info['id']):
-                                self.manual_artwork_info['id'] = info['id']
-                            else:
-                                autoRetry(self.bot.send_message)(
-                                    message.chat.id, "❌ 该作品未记录，无法修改。")
-                                error_key = 'id'
-                        else: error_key = 'id'
-                    case 'illustType':
-                        if isinstance(info['illustType'],int) and 0 <= info['illustType'] <= 2:
-                            self.manual_artwork_info['illustType'] = info['illustType']
-                        else: error_key = 'illustType'
-                    case 'title':
-                        if isinstance(info['title'], str):
-                            self.manual_artwork_info['title'] = info['title']
-                        else: error_key = 'title'
-                    case 'tags':
-                        if (isinstance(info['tags'],list) 
-                        and all(isinstance(tag,str) for tag in info['tags'])):
-                            self.manual_artwork_info['tags'] = info['tags']
-                        else: error_key = 'tags'
-                    case 'createDate':
-                        try:
-                            datetime.strptime(info['createDate'], "%Y-%m-%dT%H:%M:%S+09:00")
-                            self.manual_artwork_info['createDate'] = info['createDate']
-                        except ValueError: error_key = 'createDate'
-                    case 'updateDate':
-                        try:
-                            datetime.strptime(info['updateDate'], "%Y-%m-%dT%H:%M:%S+09:00")
-                            self.manual_artwork_info['updateDate'] = info['updateDate']
-                        except ValueError: error_key = 'updateDate'
-                    case 'authorScreenName':
-                        if isinstance(info['authorScreenName'], str):
-                            self.manual_artwork_info['authorScreenName'] = info['authorScreenName']
-                        else: error_key = 'authorScreenName'
-                    case 'authorUserId':
-                        if isinstance(info['authorUserId'], str):
-                            self.manual_artwork_info['authorUserId'] = info['authorUserId']
-                        else: error_key = 'authorUserId'
-                    case 'bookmarkTags':
-                        if (isinstance(info['bookmarkTags'], list) 
-                        and all(isinstance(tag, str) for tag in info['bookmarkTags'])):
-                            self.manual_artwork_info['bookmarkTags'] = info['bookmarkTags']
-                        else: error_key = 'bookmarkTags'
-                    case 'version':
-                        if isinstance(info['version'], int) and info['version'] >= 0:
-                            self.manual_artwork_info['version'] = info['version']
-                        else: error_key = 'version'
-                    case 'existence':
-                        if isinstance(info['existence'], bool):
-                            self.manual_artwork_info['existence'] = info['existence']
-                        else: error_key = 'existence'
-                    case _: pass
-                
-                if error_key is not None:
-                    autoRetry(self.bot.send_message)(chat_id=message.chat.id, parse_mode='HTML',
-                        text=f"❗<code>{error_key}</code> 有误，作品修改失败。")
+                    text="❗元数据不是 Toml 格式，作品修改取消。")
+                with self.manual_lock:
                     self.manual_artwork_info = None
                     self.manual_task_mode = None
-                    return
-            
+                return
+
+            validated, error_key = validateArtworkDict(info, require_all=False)
+            if error_key is not None:
+                autoRetry(self.bot.send_message)(chat_id=message.chat.id, parse_mode='HTML',
+                    text=f"❗<code>{error_key}</code> 有误或缺失，作品修改失败。")
+                with self.manual_lock:
+                    self.manual_artwork_info = None
+                    self.manual_task_mode = None
+                return
+
+            if not self.Syncher.isArtworkRecorded(validated['id']):
+                autoRetry(self.bot.send_message)(message.chat.id, "❌ 该作品未记录，无法修改。")
+                with self.manual_lock:
+                    self.manual_artwork_info = None
+                    self.manual_task_mode = None
+                return
+
+            with self.manual_lock:
+                if self.manual_artwork_info is None or self.manual_task_mode != 'modify': return
+                self.manual_artwork_info = validated
             autoRetry(self.bot.send_message)(chat_id = message.chat.id, 
                 reply_markup = self.finishProcessingPagesMarkup("Modification"), parse_mode = 'HTML',
                 text = f"<code>pages</code> 点击「➡️ 继续」后上传作品原图p0：")
         
-        if self.manual_artwork_info is not None:
-            autoRetry(self.bot.send_message)(message.chat.id, "当前有其他手动任务，请稍后再试。")
-            return
-        else:
+        with self.manual_lock:
+            if self.manual_artwork_info is not None:
+                autoRetry(self.bot.send_message)(message.chat.id, "当前有其他手动任务，请稍后再试。")
+                return
             self.manual_artwork_info = dict()
             self.manual_task_mode = 'modify'
         autoRetry(self.bot.send_message)(

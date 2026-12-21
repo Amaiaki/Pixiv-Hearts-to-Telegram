@@ -26,6 +26,7 @@ with open('config.toml', 'rt', encoding='utf-8') as f:
         timezone = timezone,
     )
     # 设置任务，并初始化
+    paths_cfg: dict = config['paths']
     tasks = Tasks(
         bot = bot,
         custom_api_server_url = config['telegram']['customApiServerURL'],
@@ -34,10 +35,11 @@ with open('config.toml', 'rt', encoding='utf-8') as f:
         channel_id = config['telegram']['archiveChatIDs']['channel'],
         group_id = config['telegram']['archiveChatIDs']['group'],
         dustbin_id = config['telegram']['archiveChatIDs']['dustbin'],
-        metadata_file_path = config['paths']['metadataFile'],
-        records_file_path = config['paths']['recordsFile'],
-        err404_cover_file_path = config['paths']['err404Picture'],
-        save_path = config['paths']['artworkSave'],
+        database_file_path = paths_cfg.get('databaseFile'),
+        metadata_file_path = paths_cfg.get('metadataFile'),
+        records_file_path = paths_cfg.get('recordsFile'),
+        err404_cover_file_path = paths_cfg['err404Picture'],
+        save_path = paths_cfg['artworkSave'],
         temp_path = './temp',
         headers = config['pixiv']['headers'],
         proxies = None,
@@ -47,13 +49,16 @@ with open('config.toml', 'rt', encoding='utf-8') as f:
 
 logger = p2t_logging.getLogger()
 
-p2t_logging.filterKeywords(exclude_keywords=[
-    'TimeoutError',
-    'urllib3.exceptions.ReadTimeoutError',
-    'requests.exceptions.ReadTimeout',
-    'requests.exceptions.ConnectionError',
-    'telebot.apihelper.ApiTelegramException',
-])
+# 仅过滤 TeleBot 轮询时的瞬时网络超时噪声，不再吞掉 ApiTelegramException 等真实错误
+p2t_logging.filterKeywords(
+    exclude_keywords=[
+        'TimeoutError',
+        'urllib3.exceptions.ReadTimeoutError',
+        'requests.exceptions.ReadTimeout',
+        'requests.exceptions.ConnectionError',
+    ],
+    target_loggers=['TeleBot'],
+)
 
 
 @bot.message_handler(commands=['start'], 

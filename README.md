@@ -25,7 +25,7 @@
 ### 2. 运行
 
 ```bash
-# 直接运行（Python 3.7+）
+# 直接运行（Python 3.10+）
 pip install -r requirements.txt
 python px2tg_main.py
 
@@ -50,6 +50,8 @@ docker compose up -d
 ```
 px2tg_main.py          # 入口
 Pixar2Tele/
+├── models.py          # 作品元数据模型与统一字段校验
+├── storage.py         # SQLite 持久化存储与旧数据自动迁移
 ├── pixiv.py           # Pixiv API（获取收藏、下载原图）
 ├── telegram.py        # Telegram 消息发送/编辑/文件管理
 ├── syncher.py         # 同步引擎（下载→上传→记录）
@@ -62,8 +64,7 @@ docker-compose.yml     # 含本地 MTProto API 的部署方案
 
 ## 数据文件
 
-- `metadata.json` — 所有作品的元数据（标题、标签、作者、同步状态等）
-- `records.csv` — 同步记录（序号、ID、存活状态）
+- `metadata/pixar2tele.db` — SQLite 数据库，存储所有作品元数据与同步记录（首次启动会自动从旧版 `metadata.json` / `records.csv` 迁移并保留原文件作备份）
 - `我的Pixiv公开收藏夹/` — 下载的原图文件
 
 ## 注意事项

@@ -25,8 +25,9 @@ def autoRetry(
     base_delay: float | int = 1,
     backoff_factor: float = 2.0,
 ):
-    '''自动重试装饰器，支持指数退避。'''
+    '''自动重试装饰器，支持指数退避、Telegram 429 限流等待与不可恢复错误快速失败。'''
     def decorator(*args, **kwargs):
+        logger = logging.getLogger('Pixar2Tele')
         err = Exception()
         delay = base_delay
         for attempt in range(max_tries):
@@ -35,8 +36,20 @@ def autoRetry(
                 return feedback
             except Exception as e:
                 err = e
+                error_code = getattr(e, 'error_code', None)
+                # 不可恢复的 Telegram 4xx 客户端错误（除 429 限流外）直接失败，避免无意义重试
+                if isinstance(error_code, int) and 400 <= error_code < 500 and error_code != 429:
+                    raise err
                 if attempt < max_tries - 1:
-                    time.sleep(delay)
+                    wait_time = delay
+                    # Telegram 429 限流：按响应中的 retry_after 精准等待
+                    if error_code == 429:
+                        result_json = getattr(e, 'result_json', None) or dict()
+                        retry_after = result_json.get('parameters', dict()).get('retry_after')
+                        if isinstance(retry_after, (int, float)) and retry_after > 0:
+                            wait_time = retry_after + 1
+                            logger.warning(f"[限流等待] Telegram 返回 429，等待 {wait_time}s 后重试。")
+                    time.sleep(wait_time)
                     delay *= backoff_factor
         raise err
     return decorator
@@ -115,12 +128,16 @@ class P2TLogging:
             return not any(kw in record.getMessage() for kw in self.EXCLUDE_KEYWORDS)
 
 
-    def filterKeywords(self, exclude_keywords: list[str]):
+    def filterKeywords(self, exclude_keywords: list[str], target_loggers: list[str] = None):
         log_filter_instance = self.KeywordFilter(exclude_keywords)
-        # 处理 root logger
+        # 仅过滤指定的 logger（如仅屏蔽 TeleBot 的轮询超时噪声）
+        if target_loggers is not None:
+            for logger_name in target_loggers:
+                logging.getLogger(logger_name).addFilter(log_filter_instance)
+            return
+        # 未指定时兼容旧行为：处理 root logger 与所有已创建的 logger
         root_logger = logging.getLogger()
         root_logger.addFilter(log_filter_instance)
-        # 处理所有已创建的 logger
         for logger_name in logging.root.manager.loggerDict:
             logger = logging.getLogger(logger_name)
             logger.addFilter(log_filter_instance)
